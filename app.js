@@ -37,7 +37,7 @@ const chat = document.getElementById("chat");
 const sysBox = document.getElementById("sys");
 const input = document.getElementById("input");
 const sendBtn = document.getElementById("send");
-const thinkBoxUI = document.getElementById("think");
+const effortEl = document.getElementById("effort");
 const usageEl = document.getElementById("usage");
 const serverEl = document.getElementById("server");
 const modelEl = document.getElementById("model");
@@ -739,7 +739,7 @@ async function run() {
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({
         messages: [{role: "system", content: systemPrompt}].concat(messages),
-        thinking: thinkBoxUI.checked,
+        effort: effortEl.value,
         conversation: convo,
         server: serverEl.value,
         model: modelEl.value,
@@ -827,14 +827,14 @@ async function showSystem() {
 
 let cfgCache = null;
 
-// 持久化当前选中的服务器与模型至 config.json
-async function saveChoice(server, model) {
+// 持久化当前选中的服务器、模型与思考强度至 config.json
+async function saveChoice(server, model, effort) {
   if (!server) return;
   try {
     await fetch("/config", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({server, model: model || ""})
+      body: JSON.stringify({server, model: model || "", effort: effort || ""})
     });
   } catch (e) {}
 }
@@ -878,6 +878,7 @@ async function initServers() {
       serverEl.appendChild(opt);
     }
     await loadModels(serverEl.value);
+    if (cfgCache["reasoning-effort"]) effortEl.value = cfgCache["reasoning-effort"];
   } catch (e) {
     add("err", "read config.json failed " + e);
   }
@@ -894,6 +895,11 @@ modelEl.onchange = () => {
   const s = (cfgCache?.["llm-servers"] || []).find((x) => x.id === serverEl.value);
   if (s) s.model = modelEl.value;
   saveChoice(serverEl.value, modelEl.value);
+};
+
+effortEl.onchange = () => {
+  if (cfgCache) cfgCache["reasoning-effort"] = effortEl.value;
+  saveChoice(serverEl.value, modelEl.value, effortEl.value);
 };
 
 initServers();

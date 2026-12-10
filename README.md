@@ -39,12 +39,12 @@ shell技能真实执行且不做沙箱隔离（预期设计，单机单用户场
 
 ## 上游
 `config.json`声明节点配置（host、api-key 与 current-llm），模型名启动时优先从 server.model 读取或问 `/models`
-`enable_thinking`必须嵌在`chat_template_kwargs`里, 放顶层会被llama.cpp忽略
-thinking开时首字约5s; 关时不吐reasoning增量, 工具轮次期间可静默约2min
+思考强度用顶层`reasoning_effort`: `off`/`low`/`high`/`xhigh`, 关闭思考用`off`
+思考开启时首字约5s; 关闭时不吐reasoning增量, 工具轮次期间可静默约2min
 
 ## 已定
 日志和对话不做清理
-`max-output`按字符算, 不改字节
+`tool-output-limit`按字符算, 不改字节
 shell不做沙箱隔离, 真实执行
 正经测试时另开`tests/`, 现在不开
 `timeout`上限进config, 默认60分钟

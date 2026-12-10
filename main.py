@@ -95,7 +95,7 @@ def do_call(runs, call):
 
 
 # 读上游一条 SSE 流: 实时产出 think/ans 事件, 结束后返回累计的 tool_calls、回答、思考和 usage
-def stream_upstream(base, model, tools, messages, thinking, max_tokens, timeout, temp, min_p, top_p, top_k, repeat_penalty, effort, headers, proxy=None):
+def stream_upstream(base, model, tools, messages, max_tokens, timeout, temp, min_p, top_p, top_k, repeat_penalty, effort, headers, proxy=None):
     body = {
         "model": model, 
         "messages": messages, 
@@ -107,7 +107,6 @@ def stream_upstream(base, model, tools, messages, thinking, max_tokens, timeout,
         "repeat_penalty": repeat_penalty,
         "stream": True,
         "max_tokens": max_tokens, 
-        "chat_template_kwargs": {"enable_thinking": thinking},
         "reasoning_effort": effort,
         "stream_options": {"include_usage": True}
     }
@@ -147,7 +146,7 @@ def stream_upstream(base, model, tools, messages, thinking, max_tokens, timeout,
 
 
 # 跑一整轮: 增量持续外抛, 每条新消息即时落盘防刷新丢失, 有工具就执行并续问
-def round_events(messages, thinking=True, server=None, model=None, path=None, name=""):
+def round_events(messages, effort=None, server=None, model=None, path=None, name=""):
     # 即时落盘: 先写 conversation 全量快照, 成功后再把新增消息追加进 sessions 账本
     def flush(new_msgs):
         if not path:
@@ -163,6 +162,7 @@ def round_events(messages, thinking=True, server=None, model=None, path=None, na
         if ev:
             yield ev
     cfg = read_config()
+    effort = effort or cfg["reasoning-effort"]
     base, model, n_ctx, hdrs, proxy = upstream(cfg, server, model)
     tools, runs = load_skills()
     max_turns = cfg["max-turns"]
@@ -173,11 +173,10 @@ def round_events(messages, thinking=True, server=None, model=None, path=None, na
     top_p = cfg["top-p"]
     top_k = cfg["top-k"]
     repeat_penalty = cfg["repeat-penalty"]
-    effort = cfg["reasoning-effort"]
     last = {}
     prev_id = messages[-1].get("id") if messages else None
     for _ in range(max_turns):
-        calls, answer, thought, usage = yield from stream_upstream(base, model, tools, messages, thinking, max_tokens, up_timeout, temp, min_p, top_p, top_k, repeat_penalty, effort, hdrs, proxy)
+        calls, answer, thought, usage = yield from stream_upstream(base, model, tools, messages, max_tokens, up_timeout, temp, min_p, top_p, top_k, repeat_penalty, effort, hdrs, proxy)
         last = usage or last
         nid = f"m_{time.time_ns()}"
         asst = {"id": nid, "parent": prev_id, "role": "assistant"}
@@ -283,6 +282,7 @@ class Handler(BaseHTTPRequestHandler):
             cfg = read_config()
             server = payload.get("server")
             model = payload.get("model")
+            effort = payload.get("effort")
             if server:
                 cfg["current-llm"] = server
                 if model:
@@ -290,6 +290,8 @@ class Handler(BaseHTTPRequestHandler):
                         if s["id"] == server:
                             s["model"] = model
                             break
+                if effort in ("off", "low", "high", "xhigh"):
+                    cfg["reasoning-effort"] = effort
                 save_config(cfg)
             return self.send(200, b'{"ok":true}')
         if self.path.startswith("/checkout/"):
@@ -325,7 +327,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.end_headers()
         try:
-            for ev in round_events(msgs, payload.get("thinking", True), server, model, path, name):
+            for ev in round_events(msgs, payload.get("effort"), server, model, path, name):
                 self.emit(ev)
         except Exception as e:
             self.emit(("error", str(e)[:200]))

@@ -64,7 +64,7 @@ def dump(report, wrap):
     return path.as_posix()
 
 
-# 执行一条命令并把报告回给模型: 入参先校验, 报告超 max-output 时不给正文只给回读路径
+# 执行一条命令并把报告回给模型: 入参先校验, 报告超 tool-output-limit 时不给正文只给回读路径
 def run(interpreter="bash", command="", pwd=".", timeout=60):
     argv = {
         "bash": ("bash", "-c"),
@@ -111,6 +111,6 @@ def run(interpreter="bash", command="", pwd=".", timeout=60):
         report = f"exit={p.returncode} pwd={workdir}\n" + streams(p.stdout, p.stderr)
 
     cfg = read_config()
-    if len(report) > cfg["max-output"]:
+    if len(report) > cfg["tool-output-limit"]:
         return "output over length " + dump(report, cfg["wrap"])
     return report

@@ -11,7 +11,7 @@
     "max-tokens": 23750,
     "max-turns": 999,
     "upstream-timeout": 9000,
-    "max-output": 5120,
+    "tool-output-limit": 5120,
     "wrap": 100,
     "proxy": "",
     "skills-dir": "skills",
