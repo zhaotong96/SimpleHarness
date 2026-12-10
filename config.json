@@ -1,18 +1,23 @@
 {
     "port": 8000,
     "bind-host": "0.0.0.0",
-    "temperature": 0,
+    "temperature": 1.1,
+    "min-p": 0.05,
+    "top-p": 1.0,
+    "top-k": 0,
+    "repeat-penalty": 1.1,
     "models-timeout": 30,
-    "default-n-ctx": 32768,
-    "max-tokens": 1024,
-    "max-turns": 8,
-    "upstream-timeout": 900,
+    "default-n-ctx": 500000,
+    "max-tokens": 23750,
+    "max-turns": 999,
+    "upstream-timeout": 9000,
     "max-output": 5120,
     "wrap": 100,
     "proxy": "",
     "skills-dir": "skills",
     "conversation-dir": ".agent/conversation",
     "sessions-dir": ".agent/sessions",
+    "reasoning-effort": "xhigh",
     "pages": {
         "/": "index.html",
         "/app.js": "app.js",
@@ -30,18 +35,11 @@
     "llm-servers": [
         {
             "id": "llm1",
-            "host": "http://127.0.0.1:8080/v1",
+            "host": "http://192.168.123.4:8081/v1",
             "api-key": "",
-            "model": "",
-            "proxy": ""
-        },
-        {
-            "id": "llm2",
-            "host": "https://api.openai.com/v1",
-            "api-key": "",
-            "model": "deepseek-v4.1-flash-1017",
-            "proxy": ""
+            "proxy": "",
+            "model": "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf"
         }
     ],
-    "current-llm": "llm2"
+    "current-llm": "llm1"
 }

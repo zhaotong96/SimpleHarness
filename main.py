@@ -95,10 +95,22 @@ def do_call(runs, call):
 
 
 # 读上游一条 SSE 流: 实时产出 think/ans 事件, 结束后返回累计的 tool_calls、回答、思考和 usage
-def stream_upstream(base, model, tools, messages, thinking, max_tokens, timeout, temp, headers, proxy=None):
-    body = {"model": model, "messages": messages, "tools": tools, "temperature": temp, "stream": True,
-            "max_tokens": max_tokens, "chat_template_kwargs": {"enable_thinking": thinking},
-            "stream_options": {"include_usage": True}}
+def stream_upstream(base, model, tools, messages, thinking, max_tokens, timeout, temp, min_p, top_p, top_k, repeat_penalty, effort, headers, proxy=None):
+    body = {
+        "model": model, 
+        "messages": messages, 
+        "tools": tools, 
+        "temperature": temp, 
+        "min_p": min_p,
+        "top_p": top_p,
+        "top_k": top_k,
+        "repeat_penalty": repeat_penalty,
+        "stream": True,
+        "max_tokens": max_tokens, 
+        "chat_template_kwargs": {"enable_thinking": thinking},
+        "reasoning_effort": effort,
+        "stream_options": {"include_usage": True}
+    }
     req_headers = {"Content-Type": "application/json", **headers}
     req = urllib.request.Request(base + "/chat/completions", data=json.dumps(body).encode("utf-8"),
                                  headers=req_headers)
@@ -134,8 +146,22 @@ def stream_upstream(base, model, tools, messages, thinking, max_tokens, timeout,
     return [calls[k] for k in sorted(calls)], "".join(answer), "".join(thought), usage
 
 
-# 跑一整轮: 增量持续外抛, 有工具就执行并续问, 结束时把用量和完整 messages 交回客户端
-def round_events(messages, thinking=True, server=None, model=None):
+# 跑一整轮: 增量持续外抛, 每条新消息即时落盘防刷新丢失, 有工具就执行并续问
+def round_events(messages, thinking=True, server=None, model=None, path=None, name=""):
+    # 即时落盘: 先写 conversation 全量快照, 成功后再把新增消息追加进 sessions 账本
+    def flush(new_msgs):
+        if not path:
+            return None
+        err = save_blob(path, messages)
+        if err:
+            return ("error", f"save fail {name} {err}"[:200])
+        append_session(name, new_msgs, server, model)
+        return None
+
+    if messages:
+        ev = flush(messages[-1:])
+        if ev:
+            yield ev
     cfg = read_config()
     base, model, n_ctx, hdrs, proxy = upstream(cfg, server, model)
     tools, runs = load_skills()
@@ -143,10 +169,15 @@ def round_events(messages, thinking=True, server=None, model=None):
     max_tokens = cfg["max-tokens"]
     up_timeout = cfg["upstream-timeout"]
     temp = cfg["temperature"]
+    min_p = cfg["min-p"]
+    top_p = cfg["top-p"]
+    top_k = cfg["top-k"]
+    repeat_penalty = cfg["repeat-penalty"]
+    effort = cfg["reasoning-effort"]
     last = {}
     prev_id = messages[-1].get("id") if messages else None
     for _ in range(max_turns):
-        calls, answer, thought, usage = yield from stream_upstream(base, model, tools, messages, thinking, max_tokens, up_timeout, temp, hdrs, proxy)
+        calls, answer, thought, usage = yield from stream_upstream(base, model, tools, messages, thinking, max_tokens, up_timeout, temp, min_p, top_p, top_k, repeat_penalty, effort, hdrs, proxy)
         last = usage or last
         nid = f"m_{time.time_ns()}"
         asst = {"id": nid, "parent": prev_id, "role": "assistant"}
@@ -156,12 +187,18 @@ def round_events(messages, thinking=True, server=None, model=None):
         if not calls:
             asst["content"] = answer
             messages.append(asst)
+            ev = flush([asst])
+            if ev:
+                yield ev
             yield ("usage", {**last, "n_ctx": n_ctx})
             yield ("done", messages)
             return
         asst["content"] = None
         asst["tool_calls"] = calls
         messages.append(asst)
+        ev = flush([asst])
+        if ev:
+            yield ev
         for c in calls:
             fn = c["function"]
             yield ("call", f"{fn['name']} {fn['arguments'] or '{}'}")
@@ -171,11 +208,17 @@ def round_events(messages, thinking=True, server=None, model=None):
             msg["parent"] = prev_id
             prev_id = tid
             messages.append(msg)
+            ev = flush([msg])
+            if ev:
+                yield ev
             yield ("result", msg["content"])
     asst = {"id": f"m_{time.time_ns()}", "parent": prev_id, "role": "assistant", "content": f"turns over {max_turns}"}
     if thought:
         asst["reasoning_content"] = thought
     messages.append(asst)
+    ev = flush([asst])
+    if ev:
+        yield ev
     yield ("usage", {**last, "n_ctx": n_ctx})
     yield ("done", messages)
 
@@ -281,19 +324,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.end_headers()
-        in_len = len(msgs)
         try:
-            for ev in round_events(msgs, payload.get("thinking", True), server, model):
+            for ev in round_events(msgs, payload.get("thinking", True), server, model, path, name):
                 self.emit(ev)
         except Exception as e:
             self.emit(("error", str(e)[:200]))
-        finally:
-            if path:
-                err = save_blob(path, msgs)
-                if err:
-                    self.emit(("error", f"save fail {name} {err}"[:200]))
-                if in_len > 1 and len(msgs) >= in_len:
-                    append_session(name, msgs[in_len - 1:], server, model)
         self.emit(("end", None))
 
     # 一条 SSE 事件, 每条都 flush, 否则浏览器要等缓冲区满才见字
