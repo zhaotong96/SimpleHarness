@@ -54,6 +54,7 @@ let convo = "";
 let systemPrompt = "";
 let lastUsage = null;
 let busy = false;
+let persistPending = null;
 
 // 常用文本文件后缀与 Markdown 语言标识映射
 function getCodeLang(name) {
@@ -180,17 +181,24 @@ function stageImageFile(file) {
   stageFile(file);
 }
 
-// 从服务端加载不可变账本流并构建分支图谱
+// 从服务端加载只追加账本流, 回放其中追加的编辑事件并构建分支图谱
 async function loadGraph() {
   if (!convo) return;
   try {
     const resp = await fetch("/sessions/" + convo);
     if (!resp.ok) return;
-    sessionRecords = await resp.json();
+    const raw = await resp.json();
+    sessionRecords = raw.filter((m) => !m.edit_id);
     sessionRecords.forEach((m, i) => {
       if (!m.id) m.id = "m_legacy_" + i;
       if (!m.parent && i > 0) m.parent = sessionRecords[i - 1].id;
     });
+    const byId = new Map(sessionRecords.map((m) => [m.id, m]));
+    for (const e of raw) {
+      if (e.edit_id && byId.has(e.edit_id) && (e.field === "content" || e.field === "reasoning_content")) {
+        byId.get(e.edit_id)[e.field] = e.value;
+      }
+    }
     if (!currentId && sessionRecords.length) {
       currentId = sessionRecords[sessionRecords.length - 1].id;
     }
@@ -509,16 +517,32 @@ function fmtUsage(u) {
   return `${u.prompt_tokens}+${u.completion_tokens} / ${u.n_ctx}` + (u.tps ? ` · ${u.tps} tok/s` : "");
 }
 
-// 当用量达 n_ctx 80% 时压缩历史: 丢弃前半段, 截断点对齐至 user 消息以保证合法轮次
-function compress(u) {
+// 当用量达 n_ctx 80% 时压缩历史: 丢弃前半段, 截断点对齐至 user 消息保证合法轮次, 并立即落盘
+async function compress(u) {
   if (!u || !u.n_ctx || (u.prompt_tokens + u.completion_tokens) < u.n_ctx * 0.8) return;
   const mid = Math.floor(messages.length / 2);
   const idx = messages.findIndex((m, i) => i >= mid && m.role === "user");
   const cut = idx > 0 ? idx : messages.findIndex((m, i) => i > 0 && m.role === "user");
-  if (cut > 0) {
-    messages = messages.slice(cut);
-    add("bot", `[上下文用量已达 80%（${u.prompt_tokens}+${u.completion_tokens} / ${u.n_ctx}），已自动压缩早期历史]`);
-  }
+  if (cut <= 0) return;
+  messages = messages.slice(cut);
+  chat.textContent = "";
+  messages.forEach(history);
+  add("bot", `[上下文用量已达 80%（${u.prompt_tokens}+${u.completion_tokens} / ${u.n_ctx}），已自动压缩早期历史并同步落盘]`);
+  if (!convo) return;
+  // 在途保存: 下一轮发送前先等它写完, 避免压缩前的旧快照覆盖新一轮
+  persistPending = (async () => {
+    try {
+      await fetch("/checkout/" + convo, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({messages})
+      });
+    } catch (e) {
+    } finally {
+      persistPending = null;
+    }
+  })();
+  await persistPending;
 }
 
 // 行内标记渲染: 代码、加粗、斜体, 纯 DOM 操作彻底免疫 XSS
@@ -693,6 +717,10 @@ function paint(ev, st) {
   } else if (ev.type === "done") {
     messages = ev.text.filter((m) => m.role !== "system");
     if (messages.length) currentId = messages[messages.length - 1].id;
+    // 全量重绘: 以服务端权威 messages 重建所有气泡, 多工具中间气泡与旧轮次都绑到最新对象
+    chat.textContent = "";
+    messages.forEach(history);
+    chat.scrollTop = chat.scrollHeight;
     compress(lastUsage);
     loadGraph();
   } else if (ev.type === "error") {
@@ -706,6 +734,7 @@ async function run() {
   if ((!text && !stagedImages.length && !stagedFiles.length) || busy) return;
   busy = true;
   sendBtn.disabled = true;
+  if (persistPending) await persistPending;
 
   let attachedText = "";
   if (stagedFiles.length) {
@@ -768,13 +797,102 @@ async function run() {
   sendBtn.disabled = false;
 }
 
-// 把磁盘恢复出来的一条消息画成与实时流一致的样式
+// 绑定单击原位编辑: 支持正文 content 或思考 reasoning_content, 兼容图文混合数组
+function bindEditable(el, msg, field = "content") {
+  if (!el || !msg) return;
+  el.style.cursor = "pointer";
+  el.title = "单击编辑内容";
+  el.onclick = (e) => {
+    if (busy || el.dataset.editing || window.getSelection().toString()) return;
+    if (e.target.tagName === "IMG" || e.target.closest("a")) return;
+    e.stopPropagation();
+    el.dataset.editing = "1";
+
+    const val = msg[field];
+    let origText = "";
+    if (typeof val === "string") origText = val;
+    else if (Array.isArray(val)) origText = val.filter((p) => p.type === "text").map((p) => p.text).join("\n");
+
+    const wrap = document.createElement("div");
+    wrap.className = "edit-wrap";
+    wrap.onclick = (ev) => ev.stopPropagation();
+
+    const ta = document.createElement("textarea");
+    ta.className = "edit-ta";
+    ta.value = origText;
+    ta.style.cssText = "width:100%;min-height:80px;box-sizing:border-box;font:inherit;padding:6px;border-radius:6px;";
+
+    const bar = document.createElement("div");
+    bar.style.cssText = "display:flex;gap:6px;justify-content:flex-end;margin-top:6px;";
+
+    const okBtn = document.createElement("button");
+    okBtn.textContent = "✓";
+    okBtn.title = "保存并落盘 (Ctrl+Enter)";
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.textContent = "✕";
+    cancelBtn.title = "取消 (Esc)";
+
+    const restoreView = () => {
+      delete el.dataset.editing;
+      if (field === "reasoning_content") el.textContent = msg.reasoning_content || "";
+      else if (msg.role === "user") renderContent(el, msg.content);
+      else renderMarkdown(el, msg.content || "");
+    };
+
+    const commitSave = async () => {
+      const nextText = ta.value;
+      if (Array.isArray(msg[field])) {
+        const imgs = msg[field].filter((p) => p.type !== "text");
+        msg[field] = nextText ? [{type: "text", text: nextText}, ...imgs] : imgs;
+      } else {
+        msg[field] = nextText;
+      }
+      const rec = sessionRecords.find((r) => r.id === msg.id);
+      if (rec) rec[field] = msg[field];
+      restoreView();
+      renderGraph();
+      if (convo) {
+        try {
+          const resp = await fetch("/checkout/" + convo, {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({messages, edit_id: msg.id, field, value: msg[field]})
+          });
+          if (!resp.ok) throw new Error(resp.status);
+        } catch (err) {
+          add("err", "保存修改失败: " + err);
+        }
+      }
+    };
+
+    okBtn.onclick = commitSave;
+    cancelBtn.onclick = restoreView;
+    ta.onkeydown = (ev) => {
+      if (ev.ctrlKey && ev.key === "Enter") commitSave();
+      if (ev.key === "Escape") restoreView();
+    };
+
+    bar.append(cancelBtn, okBtn);
+    wrap.append(ta, bar);
+    el.textContent = "";
+    el.appendChild(wrap);
+    ta.focus();
+    ta.style.height = Math.min(400, Math.max(80, ta.scrollHeight + 4)) + "px";
+  };
+}
+
+// 把磁盘恢复出来的一条消息画成与实时流一致的样式, 正文与思考块可单击编辑
 function history(m) {
-  if (m.reasoning_content) fold("think", "thinking", m.reasoning_content);
-  if (m.role === "user") add("me", m.content);
+  if (m.reasoning_content) bindEditable(fold("think", "thinking", m.reasoning_content), m, "reasoning_content");
+  if (m.role === "user") bindEditable(add("me", m.content), m, "content");
   else if (m.role === "tool") fold("result", "result", m.content);
   else if (m.tool_calls) for (const c of m.tool_calls) showCall(c.function.name + " " + (c.function.arguments || "{}"));
-  else if (m.content) renderMarkdown(add("bot"), m.content);
+  else if (m.content) {
+    const el = add("bot");
+    renderMarkdown(el, m.content);
+    bindEditable(el, m, "content");
+  }
 }
 
 // 打开页面先要回磁盘上的对话: 列名字取最新的一个, 没有就新建; 读不到必须报错, 不能装成空对话

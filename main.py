@@ -80,10 +80,11 @@ def load_skills():
     return tools, runs
 
 
-# 执行一次工具调用, 参数不合法或技能抛异常都把错误原文回给模型, 服务不替它猜
+# 执行一次工具调用并打印耗时/返回长度; 参数不合法或技能抛异常都把错误原文回给模型, 服务不替它猜
 def do_call(runs, call):
     fn = call.get("function") or {}
     name = fn.get("name") or ""
+    t0 = time.perf_counter()
     if name not in runs:
         content = f"no tool {name}"
     else:
@@ -91,10 +92,13 @@ def do_call(runs, call):
             content = str(runs[name](**json.loads(fn.get("arguments") or "{}")))
         except Exception as e:
             content = f"call error {type(e).__name__} {e}"
+    ms = int((time.perf_counter() - t0) * 1000)
+    bad = content.startswith(("no tool ", "call error "))
+    print(f"[tool] {name} -> {len(content)}c {ms}ms{' error' if bad else ''}", flush=True)
     return {"role": "tool", "tool_call_id": call["id"], "content": content}
 
 
-# 读上游一条 SSE 流: 实时产出 think/ans 事件, 结束后返回累计的 tool_calls、回答、思考和 usage
+# 读上游一条 SSE 流: 实时产出 think/ans 事件, 结束打印首字/耗时/字数/吞吐, 返回累计的 tool_calls、回答、思考和 usage
 def stream_upstream(base, model, tools, messages, max_tokens, timeout, temp, min_p, top_p, top_k, repeat_penalty, effort, headers, proxy=None):
     body = {
         "model": model, 
@@ -114,6 +118,7 @@ def stream_upstream(base, model, tools, messages, max_tokens, timeout, temp, min
     req = urllib.request.Request(base + "/chat/completions", data=json.dumps(body).encode("utf-8"),
                                  headers=req_headers)
     calls, answer, thought, usage = {}, [], [], {}
+    t0, ttft = time.perf_counter(), None
     opener = make_opener(proxy)
     with opener.open(req, timeout=timeout) as r:
         for raw in r:
@@ -129,6 +134,8 @@ def stream_upstream(base, model, tools, messages, max_tokens, timeout, temp, min
                 usage = dict(frame["usage"], tps=round(t, 2) if t else None)
                 continue
             d = frame["choices"][0].get("delta") or {}
+            if ttft is None and (d.get("reasoning_content") or d.get("content") or d.get("tool_calls")):
+                ttft = time.perf_counter() - t0
             if d.get("reasoning_content"):
                 thought.append(d["reasoning_content"])
                 yield ("think", d["reasoning_content"])
@@ -142,7 +149,12 @@ def stream_upstream(base, model, tools, messages, max_tokens, timeout, temp, min
                 slot["id"] += tc.get("id") or ""
                 slot["function"]["name"] += fn.get("name") or ""
                 slot["function"]["arguments"] += fn.get("arguments") or ""
-    return [calls[k] for k in sorted(calls)], "".join(answer), "".join(thought), usage
+    answer, thought = "".join(answer), "".join(thought)
+    u = usage or {}
+    print(f"[llm] ttft={round(ttft, 2) if ttft else None}s total={round(time.perf_counter() - t0, 1)}s "
+          f"think={len(thought)}c ans={len(answer)}c tps={u.get('tps')} "
+          f"tokens={u.get('prompt_tokens')}+{u.get('completion_tokens')}", flush=True)
+    return [calls[k] for k in sorted(calls)], answer, thought, usage
 
 
 # 跑一整轮: 增量持续外抛, 每条新消息即时落盘防刷新丢失, 有工具就执行并续问
@@ -272,6 +284,12 @@ class Handler(BaseHTTPRequestHandler):
     # 客户端半截断开不该打断这一轮, 所以每个事件都容错, 只记一次标志后续静默
     dead = False
 
+    # 屏蔽 GET 200 访问日志, 只保留错误与非 GET 请求, 避免静态资源刷屏
+    def log_message(self, fmt, *args):
+        if self.command == "GET" and len(args) >= 2 and str(args[1]) == "200":
+            return
+        super().log_message(fmt, *args)
+
     # 每次 POST 跑一轮、持久化配置或切换分支快照
     def do_POST(self):
         if self.path == "/config":
@@ -290,9 +308,10 @@ class Handler(BaseHTTPRequestHandler):
                         if s["id"] == server:
                             s["model"] = model
                             break
-                if effort in ("off", "low", "high", "xhigh"):
+                if effort in ("none", "low", "high", "xhigh"):
                     cfg["reasoning-effort"] = effort
                 save_config(cfg)
+                print(f"[config] server={server} model={model or '-'} effort={cfg['reasoning-effort']}", flush=True)
             return self.send(200, b'{"ok":true}')
         if self.path.startswith("/checkout/"):
             name = self.path[len("/checkout/"):]
@@ -307,6 +326,13 @@ class Handler(BaseHTTPRequestHandler):
             err = save_blob(path, msgs)
             if err:
                 return self.send(500, json.dumps({"error": err}).encode("utf-8"))
+            # 原位编辑作为新事件追加进账本, 不重写历史行; 前端加载时回放
+            edit_id = payload.get("edit_id")
+            field = payload.get("field")
+            if isinstance(edit_id, str) and field in ("content", "reasoning_content") and "value" in payload:
+                append_session(name, [{"edit_id": edit_id, "field": field, "value": payload["value"]}], None, None)
+            node = msgs[-1].get("id") if msgs else "-"
+            print(f"[checkout] convo={name} node={node} msgs={len(msgs)}", flush=True)
             return self.send(200, b'{"ok":true}')
         if self.path != "/chat":
             return self.send(404, b'{"error":"no path"}')
@@ -322,12 +348,13 @@ class Handler(BaseHTTPRequestHandler):
         cfg = read_config()
         server = payload.get("server") or cfg["current-llm"]
         model = payload.get("model") or ""
-        print(f"chat: server={server} model={model or '(auto)'} convo={name}", flush=True)
+        effort = payload.get("effort") or cfg["reasoning-effort"]
+        print(f"[chat] convo={name or '-'} server={server} model={model or '(auto)'} effort={effort} temp={cfg['temperature']} msgs={len(msgs)}", flush=True)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.end_headers()
         try:
-            for ev in round_events(msgs, payload.get("effort"), server, model, path, name):
+            for ev in round_events(msgs, effort, server, model, path, name):
                 self.emit(ev)
         except Exception as e:
             self.emit(("error", str(e)[:200]))
