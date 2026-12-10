@@ -119,7 +119,7 @@ def capture_desktop_png(out_path=None):
     else:
         out_file = Path(out_path)
         if not out_file.is_absolute():
-            out_file = (ROOT / out_file).resolve()
+            out_file = (AGENT / out_file).resolve()
         filename = out_file.name
 
     out_file.parent.mkdir(parents=True, exist_ok=True)
@@ -171,7 +171,7 @@ def run(path="", window=""):
         filename = f"{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 1000000:06d}.png"
         out_file = Path(path) if path else SCREENSHOTS / filename
         if not out_file.is_absolute():
-            out_file = (ROOT / out_file).resolve()
+            out_file = (AGENT / out_file).resolve()
         out_file.parent.mkdir(parents=True, exist_ok=True)
 
         dc_screen = user32.GetDC(0)

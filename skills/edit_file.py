@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
+AGENT = ROOT / ".agent"
 
 desc = {
     "action": {
@@ -14,7 +15,7 @@ desc = {
     },
     "path": {
         "type": "string",
-        "description": "Relative file path from project root."
+        "description": "Relative file path from .agent workspace directory."
     },
     "start_line": {
         "type": "integer",
@@ -49,7 +50,7 @@ def resolve_path(rel_path):
         return None
     p = Path(rel_path.strip())
     if not p.is_absolute():
-        p = (ROOT / p).resolve()
+        p = (AGENT / p).resolve()
     # Prevent editing .git internals
     try:
         if ".git" in p.parts:
