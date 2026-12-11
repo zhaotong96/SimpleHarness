@@ -822,12 +822,11 @@ function paint(ev, st) {
   }
 }
 
-// 发一轮对话: 有输入就把输入追加成新 user 节点, 无输入且末尾本来就是 user 节点则原样重发(重试); 发送时临时前置 system 消息
+// 发一轮对话: 有输入就追加新 user 节点; 无输入但历史非空时, 绝对原样重发当前 messages(不截断、不重绘)
 async function run() {
   const text = input.value.trim();
   const hasAttachment = stagedImages.length > 0 || stagedFiles.length > 0;
-  const lastMsg = messages.length ? messages[messages.length - 1] : null;
-  const retry = !text && !hasAttachment && !!lastMsg && lastMsg.role === "user";
+  const retry = !text && !hasAttachment && messages.length > 0;
   if ((!text && !hasAttachment && !retry) || busy) return;
   busy = true;
   sendBtn.disabled = true;
