@@ -157,8 +157,8 @@ def stream_upstream(base, model, tools, messages, max_tokens, timeout, temp, min
     return [calls[k] for k in sorted(calls)], answer, thought, usage
 
 
-# 跑一整轮: 增量持续外抛, 每条新消息即时落盘防刷新丢失, 有工具就执行并续问; no_tools 时不带工具只出一段文本
-def round_events(messages, effort=None, server=None, model=None, path=None, name="", no_tools=False):
+# 跑一整轮: 增量持续外抛, 每条新消息即时落盘防刷新丢失, 有工具就执行并续问; no_tools 时不带工具只出一段文本, retry 时末尾 user 已在账本里不再重复追加
+def round_events(messages, effort=None, server=None, model=None, path=None, name="", no_tools=False, retry=False):
     # 即时落盘: 先写 conversation 全量快照, 成功后再把新增消息追加进 sessions 账本
     def flush(new_msgs):
         if not path:
@@ -169,7 +169,7 @@ def round_events(messages, effort=None, server=None, model=None, path=None, name
         append_session(name, new_msgs, server, model)
         return None
 
-    if messages:
+    if messages and not retry:
         ev = flush(messages[-1:])
         if ev:
             yield ev
@@ -346,6 +346,7 @@ class Handler(BaseHTTPRequestHandler):
         if name and not path:
             return self.send(400, b'{"error":"bad conversation name"}')
         no_tools = bool(payload.get("no_tools"))
+        retry = bool(payload.get("retry"))
         cfg = read_config()
         server = payload.get("server") or cfg["current-llm"]
         model = payload.get("model") or ""
@@ -355,7 +356,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.end_headers()
         try:
-            for ev in round_events(msgs, effort, server, model, path, name, no_tools):
+            for ev in round_events(msgs, effort, server, model, path, name, no_tools, retry):
                 self.emit(ev)
         except Exception as e:
             self.emit(("error", str(e)[:200]))

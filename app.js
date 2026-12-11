@@ -594,7 +594,7 @@ async function summarizeHistory(msgs) {
 
 // 当用量达 n_ctx 80% 时压缩历史: 先折叠旧工具结果, 仍超限才摘要前半段并重连指针, 最后只落工作态
 async function compress(u) {
-  if (!u || !u.n_ctx || (u.prompt_tokens + u.completion_tokens) < u.n_ctx * 0.8) return;
+  if (!u || !u.n_ctx || typeof u.prompt_tokens !== "number" || (u.prompt_tokens + (u.completion_tokens || 0)) < u.n_ctx * 0.8) return;
   const used = u.prompt_tokens + u.completion_tokens;
 
   // 整段压缩挂到 persistPending 上: 摘要要跑几十秒, 期间用户点发送会被 run() 先等住, 不会丢消息
@@ -822,39 +822,43 @@ function paint(ev, st) {
   }
 }
 
-// 发一轮对话: 把输入追加进 messages, 发送时临时前置 system 消息与选中的模型
+// 发一轮对话: 有输入就把输入追加成新 user 节点, 无输入且末尾本来就是 user 节点则原样重发(重试); 发送时临时前置 system 消息
 async function run() {
   const text = input.value.trim();
-  if ((!text && !stagedImages.length && !stagedFiles.length) || busy) return;
+  const hasAttachment = stagedImages.length > 0 || stagedFiles.length > 0;
+  const lastMsg = messages.length ? messages[messages.length - 1] : null;
+  const retry = !text && !hasAttachment && !!lastMsg && lastMsg.role === "user";
+  if ((!text && !hasAttachment && !retry) || busy) return;
   busy = true;
   sendBtn.disabled = true;
   if (persistPending) await persistPending;
 
-  let attachedText = "";
-  if (stagedFiles.length) {
-    attachedText = stagedFiles.map((f) => `[附加文件: ${f.name}]\n\`\`\`${f.lang}\n${f.text}\n\`\`\``).join("\n\n");
-  }
-  const combinedText = [attachedText, text].filter(Boolean).join("\n\n");
-
-  let userContent = combinedText;
-  if (stagedImages.length) {
-    const parts = [];
-    if (combinedText) parts.push({type: "text", text: combinedText});
-    for (const url of stagedImages) {
-      parts.push({type: "image_url", image_url: {url}});
+  if (!retry) {
+    let attachedText = "";
+    if (stagedFiles.length) {
+      attachedText = stagedFiles.map((f) => `[附加文件: ${f.name}]\n\`\`\`${f.lang}\n${f.text}\n\`\`\``).join("\n\n");
     }
-    userContent = parts;
-  }
-  stagedImages = [];
-  stagedFiles = [];
-  renderPreview();
+    const combinedText = [attachedText, text].filter(Boolean).join("\n\n");
 
-  const userMsgId = "m_" + Date.now();
-  const userMsg = {id: userMsgId, parent: currentId, role: "user", content: userContent};
-  messages.push(userMsg);
-  currentId = userMsgId;
-  add("me", userContent);
-  input.value = "";
+    let userContent = combinedText;
+    if (stagedImages.length) {
+      const parts = [];
+      if (combinedText) parts.push({type: "text", text: combinedText});
+      for (const url of stagedImages) {
+        parts.push({type: "image_url", image_url: {url}});
+      }
+      userContent = parts;
+    }
+    stagedImages = [];
+    stagedFiles = [];
+    renderPreview();
+
+    const userMsgId = "m_" + Date.now();
+    messages.push({id: userMsgId, parent: currentId, role: "user", content: userContent});
+    currentId = userMsgId;
+    add("me", userContent);
+    input.value = "";
+  }
   const st = {bubble: null, think: null, raw: ""};
   try {
     const resp = await fetch("/chat", {
@@ -866,8 +870,7 @@ async function run() {
         conversation: convo,
         server: serverEl.value,
         model: modelEl.value,
-        parent_id: userMsg.parent,
-        node_id: userMsg.id
+        retry
       }),
     });
     await readSSE(resp, (ev) => paint(ev, st));
