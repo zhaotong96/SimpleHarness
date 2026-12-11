@@ -371,12 +371,13 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             self.dead = True
 
-    # 定长响应统一走这里, 静态页与错误都用它
+    # 定长响应统一走这里, 静态页与错误都用它; 一律禁止缓存, 否则浏览器会拿旧 app.js 与旧配置继续跑
     def send(self, status, body, kind="application/json"):
         self.send_response(status)
         ctype = kind if kind.startswith("image/") else f"{kind}; charset=utf-8"
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 

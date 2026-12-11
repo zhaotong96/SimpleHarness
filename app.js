@@ -54,7 +54,6 @@ let convo = "";
 let systemPrompt = "";
 let lastUsage = null;
 let busy = false;
-let persistPending = null;
 
 // 常用文本文件后缀与 Markdown 语言标识映射
 function getCodeLang(name) {
@@ -206,7 +205,7 @@ async function loadGraph() {
   } catch (e) {}
 }
 
-// 切换检出至指定历史节点, 从账本重建祖先路径并在前端重绘
+// 切换检出至指定历史节点, 从账本重建祖先路径并在前端重绘; 工作集已换, 上一轮用量作废
 async function checkout(targetId) {
   if (!targetId) return;
   const nodeMap = new Map(sessionRecords.map((m) => [m.id, m]));
@@ -227,6 +226,7 @@ async function checkout(targetId) {
     return copy;
   });
   currentId = targetId;
+  lastUsage = null;
 
   chat.textContent = "";
   messages.forEach(history);
@@ -550,9 +550,9 @@ async function readSSE(resp, onEvent) {
   }
 }
 
-// 让模型把一段历史压成交接摘要: 走 /chat 的 no_tools 单轮透传并关思考, 失败返回空串
-async function summarizeHistory(msgs) {
-  const transcript = msgs.map((m) => {
+// 让模型把一段历史压成交接摘要: 走 /chat 的 no_tools 单轮透传并关思考, 超过 limit 字符只留首尾, 失败返回空串
+async function summarizeHistory(msgs, limit) {
+  let transcript = msgs.map((m) => {
     if (m.tool_calls) {
       const calls = m.tool_calls.map((c) => `${c.function?.name}(${String(c.function?.arguments || "").slice(0, 120)})`).join(", ");
       return `[assistant 调用工具]: ${calls}`;
@@ -563,6 +563,10 @@ async function summarizeHistory(msgs) {
     else if (Array.isArray(m.content)) text = m.content.map((p) => (p.type === "text" ? p.text : "[图片]")).join(" ");
     return `[${m.role}]: ${text}`;
   }).join("\n");
+  if (transcript.length > limit) {
+    const half = Math.floor(limit / 2);
+    transcript = transcript.slice(0, half) + "\n...[中段省略]...\n" + transcript.slice(-half);
+  }
   const prompt = "把下面的历史对话与工具执行记录浓缩成一份【工作交接摘要】, 供后续继续开发使用。必须包含: 1.核心目标 2.已改动或创建的文件路径与关键改动 3.已排查报错的结论 4.当前进度与待办。600 字以内, 客观准确, 只输出摘要正文:\n\n" + transcript;
   try {
     const resp = await fetch("/chat", {
@@ -592,51 +596,100 @@ async function summarizeHistory(msgs) {
   }
 }
 
-// 当用量达 n_ctx 80% 时压缩历史: 先折叠旧工具结果, 仍超限才摘要前半段并重连指针, 最后只落工作态
-async function compress(u) {
-  if (!u || !u.n_ctx || typeof u.prompt_tokens !== "number" || (u.prompt_tokens + (u.completion_tokens || 0)) < u.n_ctx * 0.8) return;
-  const used = u.prompt_tokens + u.completion_tokens;
+// 粗估当前完整上下文 token 量: 计入主 systemPrompt、正文、思考过程与工具调用, 按 2 字符/token 折算, 图片每张按 4500 字符计
+function estimateTokens(msgs) {
+  let n = systemPrompt ? systemPrompt.length : 0;
+  for (const m of msgs) {
+    if (typeof m.content === "string") n += m.content.length;
+    else if (Array.isArray(m.content)) for (const p of m.content) n += p.type === "text" ? p.text.length : 4500;
+    if (m.reasoning_content) n += m.reasoning_content.length;
+    if (m.tool_calls) n += JSON.stringify(m.tool_calls).length;
+  }
+  return Math.ceil(n / 2);
+}
 
-  // 整段压缩挂到 persistPending 上: 摘要要跑几十秒, 期间用户点发送会被 run() 先等住, 不会丢消息
-  persistPending = (async () => {
-    // 1. 折叠最老的工具结果: 按 3 字符/token 粗估, 省够了就不截断也不惊动模型
-    const {n, saved} = foldOldToolResults();
-    let note = n ? `已折叠 ${n} 条早期工具结果` : "无可折叠的早期工具结果";
+// 取首轮用户指令: 已压缩过就沿用交接单里记下的原文, 否则取 messages 里第一条 user 的正文
+function firstUserText() {
+  const c = messages.find((m) => m.is_compact);
+  if (c) return c.first_user;
+  const u = messages.find((m) => m.role === "user");
+  if (!u) return "(无)";
+  const text = typeof u.content === "string" ? u.content : u.content.map((p) => (p.type === "text" ? p.text : "[图片]")).join(" ");
+  return text.slice(0, 800) || "(无)";
+}
 
-    // 2. 仍超限: 在 user 边界切掉前半段, 让模型压成交接摘要; 摘要失败就退化为直接截断
-    if (used - saved / 3 >= u.n_ctx * 0.8) {
-      const mid = Math.floor(messages.length / 2);
-      let cut = messages.findIndex((m, i) => i >= mid && m.role === "user");
-      if (cut <= 0) cut = messages.findIndex((m, i) => i > 0 && m.role === "user");
-      if (cut > 0) {
-        add("bot", `⏳ 上下文已达 80%（${used} / ${u.n_ctx}），正在把前 ${cut} 条历史压成摘要...`);
-        const summary = await summarizeHistory(messages.slice(0, cut));
-        messages = summary
-          ? [{id: "m_" + Date.now(), parent: null, role: "assistant", content: `[上下文已压缩: 前 ${cut} 条历史摘要]\n\n${summary}`}, ...messages.slice(cut)]
-          : messages.slice(cut);
-        note = summary ? `前 ${cut} 条历史已压缩为摘要` : `已丢弃前 ${cut} 条历史`;
-      }
+// 从尾部往前数第 keep 条 user 的下标, 作为"保留最近 keep 轮"的切点; 不足 keep 轮返回 -1
+function recentCut(msgs, keep) {
+  let n = 0;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (msgs[i].role === "user" && ++n === keep) return i;
+  }
+  return -1;
+}
+
+// 发送前压缩: 按当前服务器节点 n-ctx(缺省回落 default-n-ctx) 与 config.json 的 compact-ratio 判定已用量是否超限, 超限就先折叠旧工具结果,
+// 仍超限则保留最近 3 轮完整对话, 把更早历史压成"压缩告知 + 首轮指令 + 交接摘要 + 近三轮指令"的 system 交接单
+async function preCompress() {
+  if (!messages.length) return;
+  // 配置读不到必须报出来, 静默吞错会让 nCtx 归零而整条压缩链无声失效
+  let cfg;
+  try {
+    cfg = await (await fetch("/config.json", {cache: "no-store"})).json();
+  } catch (e) {
+    add("err", "前置压缩读取 config.json 失败: " + e);
+    return;
+  }
+  const curSrv = (cfg["llm-servers"] || []).find((x) => x.id === serverEl.value);
+  const nCtx = Number(curSrv?.["n-ctx"] || cfg["default-n-ctx"]) || 0;
+  const ratio = Number(cfg["compact-ratio"]) || 0.8;
+  const prev = lastUsage ? (lastUsage.prompt_tokens || 0) + (lastUsage.completion_tokens || 0) : 0;
+  const used = Math.max(prev, estimateTokens(messages));
+  if (!nCtx || used < nCtx * ratio) return;
+
+  // 第一级: 折叠最老的工具结果, 按 2 字符/token 粗估, 省够了就不惊动模型
+  const {n, saved} = foldOldToolResults();
+  let note = n ? `已折叠 ${n} 条早期工具结果` : "无可折叠的早期工具结果";
+
+  // 第二级: 仍超限就在 user 边界切掉最近 3 轮之前的历史, 让模型压成交接摘要; 摘要失败就退化为直接截断
+  if (used - saved / 2 >= nCtx * ratio) {
+    let cut = -1;
+    for (let keep = 3; keep > 0 && cut <= 0; keep--) cut = recentCut(messages, keep);
+    if (cut > 0) {
+      const goal = firstUserText();
+      const tail = messages.slice(cut);
+      const prompts = tail.filter((m) => m.role === "user")
+        .map((m, i) => `${i + 1}. ${typeof m.content === "string" ? m.content.slice(0, 300) : "[多模态消息]"}`)
+        .join("\n");
+      const status = add("bot", `⏳ 发送前检测到上下文已达 ${(used / nCtx * 100).toFixed(1)}%（${used} / ${nCtx}，阈值 ${ratio * 100}%），正在压缩前 ${cut} 条历史...`);
+      const summary = await summarizeHistory(messages.slice(0, cut), Math.floor(nCtx * 0.4) * 2);
+      status.remove();
+      const banner = `[系统通知] 本会话上下文已达阈值, 刚刚执行了一次历史压缩, 更早的对话不再逐条保留。` +
+        `以下三条是继续工作的全局依据, 后续回答必须延续它们, 不得重复已完成的工作:\n` +
+        `【首轮用户原始指令】\n${goal}\n\n` +
+        `【历史阶段工作摘要】\n${summary || "(摘要生成失败, 早期历史已丢弃)"}\n\n` +
+        `【最近三轮用户指令】\n${prompts}`;
+      messages = [{id: "m_compact_" + Date.now(), parent: null, role: "system", is_compact: true, first_user: goal, content: banner}, ...tail];
+      note = summary ? `已压缩前 ${cut} 条历史并锚定首轮与近三轮指令` : `已裁剪前 ${cut} 条历史并保留目标锚点`;
+      // 用量按压缩后的估算刷新, 否则下一轮还按压缩前的旧数字重复压缩
+      lastUsage = {prompt_tokens: estimateTokens(messages), completion_tokens: 0, n_ctx: nCtx};
+      usageEl.textContent = fmtUsage(lastUsage);
     }
+  }
 
-    chat.textContent = "";
-    messages.forEach(history);
-    chat.scrollTop = chat.scrollHeight;
-    add("bot", `[上下文已达 80%（${used} / ${u.n_ctx}），${note}]`);
+  chat.textContent = "";
+  messages.forEach(history);
+  add("bot", `🗜️ 前置压缩完成（原用量 ${used} / ${nCtx}），${note}`);
 
-    // 3. 只落工作态快照, 账本保持只追加不动
-    if (!convo) return;
-    try {
-      await fetch("/checkout/" + convo, {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({messages})
-      });
-    } catch (e) {
-    }
-  })().finally(() => {
-    persistPending = null;
-  });
-  await persistPending;
+  // 只落工作态快照, 账本保持只追加不动
+  if (!convo) return;
+  try {
+    await fetch("/checkout/" + convo, {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({messages})
+    });
+  } catch (e) {
+  }
 }
 
 // 行内标记渲染: 代码、加粗、斜体, 纯 DOM 操作彻底免疫 XSS
@@ -782,7 +835,7 @@ function renderMarkdown(container, text) {
   flushPara();
 }
 
-// 服务端每条 SSE 事件按类型落到不同的块里; done 回来的数组要滤掉 system, 那是发送时临时前置的
+// 服务端每条 SSE 事件按类型落到不同的块里; done 回来的数组滤掉主 system, 压缩交接单从前端工作态补回
 function paint(ev, st) {
   if (ev.type === "think") {
     if (!st.think) st.think = fold("think", "thinking", "");
@@ -809,20 +862,22 @@ function paint(ev, st) {
     lastUsage = ev.text;
     usageEl.textContent = fmtUsage(ev.text);
   } else if (ev.type === "done") {
-    messages = ev.text.filter((m) => m.role !== "system");
+    // 交接单只活在前端工作态: 发送时 cleanMsgs 剥掉了 is_compact, 服务端回显里认不出来, 必须从本地补回
+    const compactNode = messages.find((m) => m.is_compact);
+    const nonSystem = ev.text.filter((m) => m.role !== "system");
+    messages = compactNode ? [compactNode, ...nonSystem] : nonSystem;
     if (messages.length) currentId = messages[messages.length - 1].id;
     // 全量重绘: 以服务端权威 messages 重建所有气泡, 多工具中间气泡与旧轮次都绑到最新对象
     chat.textContent = "";
     messages.forEach(history);
     chat.scrollTop = chat.scrollHeight;
-    compress(lastUsage);
     loadGraph();
   } else if (ev.type === "error") {
     add("err", "error " + ev.text);
   }
 }
 
-// 发一轮对话: 有输入就追加新 user 节点; 无输入但历史非空时, 绝对原样重发当前 messages(不截断、不重绘)
+// 发一轮对话: 先做发送前压缩, 有输入就追加新 user 节点; 无输入但历史非空时, 绝对原样重发当前 messages(不截断、不重绘)
 async function run() {
   const text = input.value.trim();
   const hasAttachment = stagedImages.length > 0 || stagedFiles.length > 0;
@@ -830,7 +885,7 @@ async function run() {
   if ((!text && !hasAttachment && !retry) || busy) return;
   busy = true;
   sendBtn.disabled = true;
-  if (persistPending) await persistPending;
+  await preCompress();
 
   if (!retry) {
     let attachedText = "";
@@ -858,13 +913,20 @@ async function run() {
     add("me", userContent);
     input.value = "";
   }
+  // 请求体结构: 主 system(AGENTS.md+技能清单) -> 压缩交接单(若有, 固定在 messages[0]) -> 最近对话 -> 新提问
   const st = {bubble: null, think: null, raw: ""};
   try {
+    const cleanMsgs = messages.map(({role, content, tool_calls, tool_call_id}) => {
+      const m = {role, content};
+      if (tool_calls) m.tool_calls = tool_calls;
+      if (tool_call_id) m.tool_call_id = tool_call_id;
+      return m;
+    });
     const resp = await fetch("/chat", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({
-        messages: [{role: "system", content: systemPrompt}].concat(messages),
+        messages: [{role: "system", content: systemPrompt}].concat(cleanMsgs),
         effort: effortEl.value,
         conversation: convo,
         server: serverEl.value,
@@ -965,8 +1027,9 @@ function bindEditable(el, msg, field = "content") {
   };
 }
 
-// 把磁盘恢复出来的一条消息画成与实时流一致的样式, 正文与思考块可单击编辑
+// 把磁盘恢复出来的一条消息画成与实时流一致的样式, 压缩交接单画成折叠块, 正文与思考块可单击编辑
 function history(m) {
+  if (m.is_compact) return fold("system", "🗜️ 上下文压缩交接摘要（点击展开）", m.content);
   if (m.reasoning_content) bindEditable(fold("think", "thinking", m.reasoning_content), m, "reasoning_content");
   if (m.role === "user") bindEditable(add("me", m.content), m, "content");
   else if (m.role === "tool") fold("result", "result", m.content);
@@ -995,7 +1058,9 @@ async function restore() {
       add("err", "conversation unreadable " + (data.error || resp.status));
       return;
     }
-    messages = (data.messages || []).filter((m) => m.role !== "system");
+    messages = (data.messages || [])
+      .map((m) => (m.role === "system" && String(m.content || "").startsWith("[系统通知] 本会话上下文已达阈值") ? {...m, is_compact: true} : m))
+      .filter((m) => m.role !== "system" || m.is_compact);
   } catch (e) {
     add("err", "conversation unreadable " + e);
     return;
