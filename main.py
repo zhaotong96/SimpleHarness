@@ -157,8 +157,8 @@ def stream_upstream(base, model, tools, messages, max_tokens, timeout, temp, min
     return [calls[k] for k in sorted(calls)], answer, thought, usage
 
 
-# 跑一整轮: 增量持续外抛, 每条新消息即时落盘防刷新丢失, 有工具就执行并续问
-def round_events(messages, effort=None, server=None, model=None, path=None, name=""):
+# 跑一整轮: 增量持续外抛, 每条新消息即时落盘防刷新丢失, 有工具就执行并续问; no_tools 时不带工具只出一段文本
+def round_events(messages, effort=None, server=None, model=None, path=None, name="", no_tools=False):
     # 即时落盘: 先写 conversation 全量快照, 成功后再把新增消息追加进 sessions 账本
     def flush(new_msgs):
         if not path:
@@ -176,7 +176,7 @@ def round_events(messages, effort=None, server=None, model=None, path=None, name
     cfg = read_config()
     effort = effort or cfg["reasoning-effort"]
     base, model, n_ctx, hdrs, proxy = upstream(cfg, server, model)
-    tools, runs = load_skills()
+    tools, runs = ([], {}) if no_tools else load_skills()
     max_turns = cfg["max-turns"]
     max_tokens = cfg["max-tokens"]
     up_timeout = cfg["upstream-timeout"]
@@ -345,6 +345,7 @@ class Handler(BaseHTTPRequestHandler):
         path = convo_path(name) if name else None
         if name and not path:
             return self.send(400, b'{"error":"bad conversation name"}')
+        no_tools = bool(payload.get("no_tools"))
         cfg = read_config()
         server = payload.get("server") or cfg["current-llm"]
         model = payload.get("model") or ""
@@ -354,7 +355,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.end_headers()
         try:
-            for ev in round_events(msgs, effort, server, model, path, name):
+            for ev in round_events(msgs, effort, server, model, path, name, no_tools):
                 self.emit(ev)
         except Exception as e:
             self.emit(("error", str(e)[:200]))

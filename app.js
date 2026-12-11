@@ -517,20 +517,114 @@ function fmtUsage(u) {
   return `${u.prompt_tokens}+${u.completion_tokens} / ${u.n_ctx}` + (u.tps ? ` · ${u.tps} tok/s` : "");
 }
 
-// 当用量达 n_ctx 80% 时压缩历史: 丢弃前半段, 截断点对齐至 user 消息保证合法轮次, 并立即落盘
+// 折叠最老 keep 条之外的超长工具结果, 返回折叠条数与节省字符; 只改工作态, 账本原文不动
+function foldOldToolResults(keep = 6, maxChars = 240) {
+  const idx = [];
+  messages.forEach((m, i) => { if (m.role === "tool") idx.push(i); });
+  let n = 0, saved = 0;
+  for (const i of idx.slice(0, -keep)) {
+    const c = String(messages[i].content || "");
+    if (c.length <= maxChars) continue;
+    messages[i].content = `[已折叠早期工具结果, 原长 ${c.length} 字符: ${c.slice(0, 120).replace(/\n/g, " ")}...]`;
+    saved += c.length - messages[i].content.length;
+    n++;
+  }
+  return {n, saved};
+}
+
+// 读一条 SSE 流, 逐个事件交给回调
+async function readSSE(resp, onEvent) {
+  const reader = resp.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  while (true) {
+    const {value, done} = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, {stream: true});
+    let cut;
+    while ((cut = buf.indexOf("\n\n")) >= 0) {
+      const chunk = buf.slice(0, cut).trim();
+      buf = buf.slice(cut + 2);
+      if (chunk.startsWith("data:")) onEvent(JSON.parse(chunk.slice(5)));
+    }
+  }
+}
+
+// 让模型把一段历史压成交接摘要: 走 /chat 的 no_tools 单轮透传并关思考, 失败返回空串
+async function summarizeHistory(msgs) {
+  const transcript = msgs.map((m) => {
+    if (m.tool_calls) {
+      const calls = m.tool_calls.map((c) => `${c.function?.name}(${String(c.function?.arguments || "").slice(0, 120)})`).join(", ");
+      return `[assistant 调用工具]: ${calls}`;
+    }
+    if (m.role === "tool") return `[工具返回]: ${String(m.content || "").slice(0, 400)}`;
+    let text = "";
+    if (typeof m.content === "string") text = m.content;
+    else if (Array.isArray(m.content)) text = m.content.map((p) => (p.type === "text" ? p.text : "[图片]")).join(" ");
+    return `[${m.role}]: ${text}`;
+  }).join("\n");
+  const prompt = "把下面的历史对话与工具执行记录浓缩成一份【工作交接摘要】, 供后续继续开发使用。必须包含: 1.核心目标 2.已改动或创建的文件路径与关键改动 3.已排查报错的结论 4.当前进度与待办。600 字以内, 客观准确, 只输出摘要正文:\n\n" + transcript;
+  try {
+    const resp = await fetch("/chat", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        messages: [
+          {role: "system", content: "你是上下文压缩器, 只输出摘要正文, 不调用工具, 不复述指令。"},
+          {role: "user", content: prompt}
+        ],
+        effort: "none",
+        conversation: "",
+        server: serverEl.value,
+        model: modelEl.value,
+        no_tools: true
+      })
+    });
+    if (!resp.ok) return "";
+    let text = "";
+    await readSSE(resp, (ev) => {
+      if (ev.type === "ans") text += ev.text;
+      if (ev.type === "error") text = "";
+    });
+    return text.trim();
+  } catch (e) {
+    return "";
+  }
+}
+
+// 当用量达 n_ctx 80% 时压缩历史: 先折叠旧工具结果, 仍超限才摘要前半段并重连指针, 最后只落工作态
 async function compress(u) {
   if (!u || !u.n_ctx || (u.prompt_tokens + u.completion_tokens) < u.n_ctx * 0.8) return;
-  const mid = Math.floor(messages.length / 2);
-  const idx = messages.findIndex((m, i) => i >= mid && m.role === "user");
-  const cut = idx > 0 ? idx : messages.findIndex((m, i) => i > 0 && m.role === "user");
-  if (cut <= 0) return;
-  messages = messages.slice(cut);
-  chat.textContent = "";
-  messages.forEach(history);
-  add("bot", `[上下文用量已达 80%（${u.prompt_tokens}+${u.completion_tokens} / ${u.n_ctx}），已自动压缩早期历史并同步落盘]`);
-  if (!convo) return;
-  // 在途保存: 下一轮发送前先等它写完, 避免压缩前的旧快照覆盖新一轮
+  const used = u.prompt_tokens + u.completion_tokens;
+
+  // 整段压缩挂到 persistPending 上: 摘要要跑几十秒, 期间用户点发送会被 run() 先等住, 不会丢消息
   persistPending = (async () => {
+    // 1. 折叠最老的工具结果: 按 3 字符/token 粗估, 省够了就不截断也不惊动模型
+    const {n, saved} = foldOldToolResults();
+    let note = n ? `已折叠 ${n} 条早期工具结果` : "无可折叠的早期工具结果";
+
+    // 2. 仍超限: 在 user 边界切掉前半段, 让模型压成交接摘要; 摘要失败就退化为直接截断
+    if (used - saved / 3 >= u.n_ctx * 0.8) {
+      const mid = Math.floor(messages.length / 2);
+      let cut = messages.findIndex((m, i) => i >= mid && m.role === "user");
+      if (cut <= 0) cut = messages.findIndex((m, i) => i > 0 && m.role === "user");
+      if (cut > 0) {
+        add("bot", `⏳ 上下文已达 80%（${used} / ${u.n_ctx}），正在把前 ${cut} 条历史压成摘要...`);
+        const summary = await summarizeHistory(messages.slice(0, cut));
+        messages = summary
+          ? [{id: "m_" + Date.now(), parent: null, role: "assistant", content: `[上下文已压缩: 前 ${cut} 条历史摘要]\n\n${summary}`}, ...messages.slice(cut)]
+          : messages.slice(cut);
+        note = summary ? `前 ${cut} 条历史已压缩为摘要` : `已丢弃前 ${cut} 条历史`;
+      }
+    }
+
+    chat.textContent = "";
+    messages.forEach(history);
+    chat.scrollTop = chat.scrollHeight;
+    add("bot", `[上下文已达 80%（${used} / ${u.n_ctx}），${note}]`);
+
+    // 3. 只落工作态快照, 账本保持只追加不动
+    if (!convo) return;
     try {
       await fetch("/checkout/" + convo, {
         method: "POST",
@@ -538,10 +632,10 @@ async function compress(u) {
         body: JSON.stringify({messages})
       });
     } catch (e) {
-    } finally {
-      persistPending = null;
     }
-  })();
+  })().finally(() => {
+    persistPending = null;
+  });
   await persistPending;
 }
 
@@ -776,20 +870,7 @@ async function run() {
         node_id: userMsg.id
       }),
     });
-    const reader = resp.body.getReader();
-    const dec = new TextDecoder();
-    let buf = "";
-    while (true) {
-      const {value, done} = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, {stream: true});
-      let cut;
-      while ((cut = buf.indexOf("\n\n")) >= 0) {
-        const chunk = buf.slice(0, cut).trim();
-        buf = buf.slice(cut + 2);
-        if (chunk.startsWith("data:")) paint(JSON.parse(chunk.slice(5)), st);
-      }
-    }
+    await readSSE(resp, (ev) => paint(ev, st));
   } catch (e) {
     add("err", String(e));
   }
