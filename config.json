@@ -40,6 +40,12 @@
             "api-key": "",
             "proxy": "",
             "model": "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf"
+        },
+        {
+            "id": "openrouter",
+            "host": "https://openrouter.ai/api/v1",
+            "api-key": "${OPENROUTER_API_KEY}",
+            "proxy": ""
         }
     ],
     "current-llm": "llm1"

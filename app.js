@@ -915,6 +915,13 @@ function paint(ev, st) {
   }
 }
 
+// 首条 system 消息: OpenRouter 节点带 ephemeral 缓存标记, 复用它稳定的前缀缓存
+function systemMessage() {
+  const s = (cfgCache?.["llm-servers"] || []).find((x) => x.id === serverEl.value);
+  if (!/openrouter\.ai/.test(s?.host || "")) return {role: "system", content: systemPrompt};
+  return {role: "system", content: [{type: "text", text: systemPrompt, cache_control: {type: "ephemeral"}}]};
+}
+
 // 发一轮对话: 先做发送前压缩, 有输入就追加新 user 节点; 无输入但历史非空时, 绝对原样重发当前 messages(不截断、不重绘)
 async function run() {
   const text = input.value.trim();
@@ -964,7 +971,7 @@ async function run() {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({
-        messages: [{role: "system", content: systemPrompt}].concat(cleanMsgs),
+        messages: [systemMessage()].concat(cleanMsgs),
         effort: effortEl.value,
         conversation: convo,
         server: serverEl.value,
@@ -1202,9 +1209,11 @@ async function showSystem() {
 
 let cfgCache = null;
 
-// 持久化当前选中的服务器、模型与思考强度至 config.json
+// 持久化当前选中的服务器、模型与思考强度至 config.json; 环境变量服务器的模型是自动识别的, 绝不落盘
 async function saveChoice(server, model, effort) {
   if (!server) return;
+  const s = (cfgCache?.["llm-servers"] || []).find((x) => x.id === server);
+  if (envKeyName(s)) return;
   try {
     await fetch("/config", {
       method: "POST",
@@ -1214,30 +1223,72 @@ async function saveChoice(server, model, effort) {
   } catch (e) {}
 }
 
+let modelMeta = new Map();
+
+// OpenRouter 的思考档位映射到界面的 low/high/xhigh
+const EFFORT_LEVEL = {max: "xhigh", xhigh: "xhigh", high: "high", medium: "high", low: "low", minimal: "low"};
+
+// 强制思考的模型不允许选 none: 隐藏该档位, 当前是 none 就切到模型默认强度
+function applyEffort() {
+  const meta = modelMeta.get(modelEl.value);
+  const forced = !!(meta && meta.mandatory);
+  const none = effortEl.querySelector('option[value="none"]');
+  if (none) {
+    none.hidden = forced;
+    none.disabled = forced;
+  }
+  if (forced && effortEl.value === "none") {
+    effortEl.value = EFFORT_LEVEL[meta.default_effort] || "high";
+  }
+}
+
 // 联动拉取指定服务器下的模型列表并恢复已选模型
 async function loadModels(serverId) {
   if (!serverId) return;
   modelEl.innerHTML = "<option>loading...</option>";
   try {
     const list = await (await fetch("/models?server=" + encodeURIComponent(serverId))).json();
+    const ids = list.map((m) => m.id).sort((a, b) => a.localeCompare(b));
+    modelMeta = new Map(list.map((m) => [m.id, m.reasoning || null]));
     modelEl.innerHTML = "";
-    for (const m of list) {
+    for (const id of ids) {
       const opt = document.createElement("option");
-      opt.value = m;
-      opt.textContent = m;
+      opt.value = id;
+      opt.textContent = id;
       modelEl.appendChild(opt);
     }
     const s = (cfgCache?.["llm-servers"] || []).find((x) => x.id === serverId);
-    if (s && s.model && list.includes(s.model)) {
+    if (s && s.model && ids.includes(s.model)) {
       modelEl.value = s.model;
-    } else if (list.length) {
-      modelEl.value = list[0];
-      if (s) s.model = list[0];
-      saveChoice(serverId, list[0]);
+    } else if (ids.length) {
+      modelEl.value = ids[0];
+      if (s) s.model = ids[0];
+      saveChoice(serverId, ids[0]);
     }
   } catch (e) {
     modelEl.innerHTML = "<option value=''>load error</option>";
   }
+  applyEffort();
+}
+
+// 形如 ${ENV_NAME} 的 api-key 返回变量名, 普通字面量返回 null
+function envKeyName(s) {
+  const m = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(s?.["api-key"] || "");
+  return m ? m[1] : null;
+}
+
+let envCache = null;
+
+// 探测环境变量是否已配置: 后端只回布尔值, 前端永远拿不到密钥本身
+async function envSet(name) {
+  if (!envCache) {
+    try {
+      envCache = await (await fetch("/env")).json();
+    } catch (e) {
+      envCache = {};
+    }
+  }
+  return !!envCache[name];
 }
 
 // 读取 config.json 配置并填充服务器列表, 随后联动拉取可用模型
@@ -1245,13 +1296,23 @@ async function initServers() {
   try {
     cfgCache = await (await fetch("/config.json")).json();
     serverEl.innerHTML = "";
+    // 环境变量没配置的服务器不展示, 已配置的收进 servers
+    const servers = [];
     for (const s of cfgCache["llm-servers"]) {
+      const env = envKeyName(s);
+      if (env && !(await envSet(env))) continue;
+      servers.push(s);
       const opt = document.createElement("option");
       opt.value = s.id;
       opt.textContent = s.id;
-      if (s.id === cfgCache["current-llm"]) opt.selected = true;
       serverEl.appendChild(opt);
     }
+    // 环境变量服务器自动选中: 模型列表自动加载, 且选择永不落盘
+    let want = servers[0]?.id;
+    if (servers.some((s) => s.id === cfgCache["current-llm"])) want = cfgCache["current-llm"];
+    const auto = servers.find((s) => envKeyName(s));
+    if (auto) want = auto.id;
+    if (want) serverEl.value = want;
     await loadModels(serverEl.value);
     if (cfgCache["reasoning-effort"]) effortEl.value = cfgCache["reasoning-effort"];
   } catch (e) {
@@ -1269,6 +1330,7 @@ serverEl.onchange = async () => {
 modelEl.onchange = () => {
   const s = (cfgCache?.["llm-servers"] || []).find((x) => x.id === serverEl.value);
   if (s) s.model = modelEl.value;
+  applyEffort();
   saveChoice(serverEl.value, modelEl.value);
 };
 

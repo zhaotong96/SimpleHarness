@@ -23,6 +23,18 @@ def read_config():
     return json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 
 
+# api-key 的 ${ENV} 占位解析: 返回变量名, 普通字面量返回 None
+def env_name(s):
+    k = s.get("api-key") or ""
+    return k[2:-1] if k.startswith("${") and k.endswith("}") else None
+
+
+# 请求时解析真实 api-key: 占位从环境变量现取, 字面量原样使用, 密钥永不落盘
+def api_key(s):
+    name = env_name(s)
+    return os.environ.get(name, "") if name else s.get("api-key") or ""
+
+
 # 按配置目录键定位文件, 每次从磁盘读新值并确保目录存在
 def store_file(key, name, ext):
     p = ROOT / read_config()[key] / f"{name}.{ext}"
@@ -42,7 +54,8 @@ def make_opener(proxy=None):
 # 请求指定上游的 /models 列表, 返回完整原始数据
 def fetch_models(s, timeout, proxy=None):
     base = s["host"].rstrip("/")
-    hdrs = {"Authorization": f"Bearer {s['api-key']}"} if s.get("api-key") else {}
+    key = api_key(s)
+    hdrs = {"Authorization": f"Bearer {key}"} if key else {}
     req = urllib.request.Request(base + "/models", headers=hdrs)
     opener = make_opener(proxy)
     with opener.open(req, timeout=timeout) as r:
@@ -54,7 +67,8 @@ def upstream(cfg, server_id=None, model_id=None):
     sid = server_id or cfg["current-llm"]
     s = next(x for x in cfg["llm-servers"] if x["id"] == sid)
     base = s["host"].rstrip("/")
-    hdrs = {"Authorization": f"Bearer {s['api-key']}"} if s.get("api-key") else {}
+    key = api_key(s)
+    hdrs = {"Authorization": f"Bearer {key}"} if key else {}
     proxy = s.get("proxy") if "proxy" in s else cfg.get("proxy")
     if model_id or s.get("model"):
         model = model_id or s["model"]
@@ -412,6 +426,10 @@ class Handler(BaseHTTPRequestHandler):
     # 读接口: 动态 API 优先分发, 其余走静态白名单
     def do_GET(self):
         cfg = read_config()
+        if self.path == "/env":
+            # 只报配置里 ${ENV} 占位引用的变量是否已配置, 绝不回传值
+            names = [env_name(s) for s in cfg["llm-servers"]]
+            return self.send(200, json.dumps({n: bool(os.environ.get(n)) for n in names if n}).encode("utf-8"))
         if self.path.startswith("/models"):
             query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             sid = query.get("server", [cfg["current-llm"]])[0]
@@ -420,7 +438,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(404, b'{"error":"no server"}')
             try:
                 proxy = s.get("proxy") if "proxy" in s else cfg.get("proxy")
-                models = [m["id"] for m in fetch_models(s, cfg["models-timeout"], proxy)]
+                models = [{"id": m["id"], "reasoning": m.get("reasoning")} for m in fetch_models(s, cfg["models-timeout"], proxy)]
                 return self.send(200, json.dumps(models, ensure_ascii=False).encode("utf-8"))
             except Exception as e:
                 return self.send(500, json.dumps({"error": str(e)[:120]}).encode("utf-8"))
