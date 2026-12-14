@@ -68,6 +68,8 @@ details.result pre { color: #9fd6a0; }
 #upload-label:hover { color: #dcdcdc; }
 .chat-img { max-width: 320px; max-height: 240px; border-radius: 4px; display: block; margin: 6px 0; object-fit: contain; background: #16181d; border: 1px solid #2a313d; }
 #usage { color: #888; font-size: 12px; white-space: nowrap; margin-right: auto; }
+#watch-hint { color: #d8a657; font-size: 12px; }
+#watch-hint.hidden { display: none; }
 #bar select { background: #101215; color: #dcdcdc; border: 1px solid #2b2f36; border-radius: 6px; padding: 6px 8px; font: inherit; font-size: 12px; }
 #bar label { color: #888; font-size: 12px; white-space: nowrap; }
 #input { flex: 1; background: #101215; color: #dcdcdc; border: 1px solid #2b2f36; border-radius: 6px; padding: 8px; resize: vertical; font: inherit; }

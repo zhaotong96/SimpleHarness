@@ -4,6 +4,7 @@ import inspect
 import json
 import os
 import re
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -11,6 +12,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+
+# 进程内活跃会话登记表: 只标记"此刻有线程在跑这一轮", 不承载任何会话数据, 重启即自然归零
+ACTIVE_CONVOS = set()
+ACTIVE_LOCK = threading.Lock()
 
 
 # 读 config.json 配置, 无全局缓存以便即改即用
@@ -157,7 +162,7 @@ def stream_upstream(base, model, tools, messages, max_tokens, timeout, temp, min
     return [calls[k] for k in sorted(calls)], answer, thought, usage
 
 
-# 跑一整轮: 增量持续外抛, 每条新消息即时落盘防刷新丢失, 有工具就执行并续问; no_tools 时不带工具只出一段文本, retry 时末尾 user 已在账本里不再重复追加
+# 跑一整轮: 增量持续外抛, 每条新消息即时落盘防刷新丢失, 真实 usage 钉在 assistant 节点上随快照与账本落盘, 有工具就执行并续问; no_tools 时不带工具只出一段文本, retry 时末尾 user 已在账本里不再重复追加
 def round_events(messages, effort=None, server=None, model=None, path=None, name="", no_tools=False, retry=False):
     # 即时落盘: 先写 conversation 全量快照, 成功后再把新增消息追加进 sessions 账本
     def flush(new_msgs):
@@ -192,6 +197,9 @@ def round_events(messages, effort=None, server=None, model=None, path=None, name
         last = usage or last
         nid = f"m_{time.time_ns()}"
         asst = {"id": nid, "parent": prev_id, "role": "assistant"}
+        # 把本轮上游回报的真实用量钉在该节点上: 工作态快照与账本都会原样落盘, 前端刷新或切分支时直接读回, 不再靠字符数盲猜
+        if last:
+            asst["_usage"] = {**last, "n_ctx": n_ctx}
         prev_id = nid
         if thought:
             asst["reasoning_content"] = thought
@@ -252,7 +260,15 @@ def save_blob(path, messages):
     tmp = path.with_suffix(f".{os.getpid()}.{time.time_ns()}.tmp")
     try:
         tmp.write_text(json.dumps(messages, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, path)
+        # 目标文件被杀软/索引器瞬时占用时 os.replace 会抛 WinError 5, 短暂重试即可; 一次失败就等于丢一条消息, 不能忍
+        for i in range(20):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if i == 19:
+                    raise
+                time.sleep(0.02)
     except OSError as e:
         return f"{type(e).__name__} {e}"
     finally:
@@ -345,12 +361,19 @@ class Handler(BaseHTTPRequestHandler):
         path = convo_path(name) if name else None
         if name and not path:
             return self.send(400, b'{"error":"bad conversation name"}')
+        # 先把配置读齐再占位: 占位后到 try 之间不允许再有可失败的调用, 否则该会话会永久卡在 busy
         no_tools = bool(payload.get("no_tools"))
         retry = bool(payload.get("retry"))
         cfg = read_config()
         server = payload.get("server") or cfg["current-llm"]
         model = payload.get("model") or ""
         effort = payload.get("effort") or cfg["reasoning-effort"]
+        # 同一会话同时只准跑一轮: 前端误触或刷新后重发都从这里被挡住, 避免两轮结果互相覆盖
+        if name:
+            with ACTIVE_LOCK:
+                if name in ACTIVE_CONVOS:
+                    return self.send(409, b'{"error":"conversation busy"}')
+                ACTIVE_CONVOS.add(name)
         print(f"[chat] convo={name or '-'} server={server} model={model or '(auto)'} effort={effort} temp={cfg['temperature']} msgs={len(msgs)}", flush=True)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -360,6 +383,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.emit(ev)
         except Exception as e:
             self.emit(("error", str(e)[:200]))
+        finally:
+            # 整轮(含全部工具调用)彻底结束后才摘牌, 中途断连也一样摘
+            if name:
+                with ACTIVE_LOCK:
+                    ACTIVE_CONVOS.discard(name)
         self.emit(("end", None))
 
     # 一条 SSE 事件, 每条都 flush, 否则浏览器要等缓冲区满才见字
@@ -403,6 +431,12 @@ class Handler(BaseHTTPRequestHandler):
             root = ROOT / cfg["conversation-dir"]
             names = sorted(p.stem for p in root.glob("*.json")) if root.is_dir() else []
             return self.send(200, json.dumps(names).encode("utf-8"))
+        if self.path.startswith("/status/"):
+            # 刷新后的新页面靠它判断后台是否还在跑这一轮
+            name = self.path[len("/status/"):]
+            with ACTIVE_LOCK:
+                busy = name in ACTIVE_CONVOS
+            return self.send(200, json.dumps({"busy": busy}).encode("utf-8"))
         if self.path.startswith("/sessions/"):
             name = self.path[len("/sessions/"):]
             if not convo_path(name):

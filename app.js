@@ -205,7 +205,7 @@ async function loadGraph() {
   } catch (e) {}
 }
 
-// 切换检出至指定历史节点, 从账本重建祖先路径并在前端重绘; 工作集已换, 上一轮用量作废
+// 切换检出至指定历史节点, 从账本重建祖先路径并在前端重绘; 用量随节点恢复为该节点当时的真实消耗
 async function checkout(targetId) {
   if (!targetId) return;
   const nodeMap = new Map(sessionRecords.map((m) => [m.id, m]));
@@ -226,7 +226,15 @@ async function checkout(targetId) {
     return copy;
   });
   currentId = targetId;
+  // 用量跟着节点走: 目标节点或它最近一个带 _usage 的祖先, 一条都没有才留空交给估算兜底
   lastUsage = null;
+  for (let n = nodeMap.get(targetId); n; n = n.parent ? nodeMap.get(n.parent) : null) {
+    if (n._usage) {
+      lastUsage = n._usage;
+      break;
+    }
+  }
+  usageEl.textContent = lastUsage ? fmtUsage(lastUsage) : "";
 
   chat.textContent = "";
   messages.forEach(history);
@@ -596,16 +604,40 @@ async function summarizeHistory(msgs, limit) {
   }
 }
 
-// 粗估当前完整上下文 token 量: 计入主 systemPrompt、正文、思考过程与工具调用, 按 2 字符/token 折算, 图片每张按 4500 字符计
+// 粗估一次真实上行载荷的 token 量: 与 cleanMsgs 同构, 只算真正发出去的 role/content/tool_calls/tool_call_id,
+// 历史 reasoning_content 已被 cleanMsgs 剥掉故不计, 图片每张折 2600 字符, 整体按 2.5 字符/token 折算
 function estimateTokens(msgs) {
   let n = systemPrompt ? systemPrompt.length : 0;
   for (const m of msgs) {
     if (typeof m.content === "string") n += m.content.length;
-    else if (Array.isArray(m.content)) for (const p of m.content) n += p.type === "text" ? p.text.length : 4500;
-    if (m.reasoning_content) n += m.reasoning_content.length;
+    else if (Array.isArray(m.content)) for (const p of m.content) n += p.type === "text" ? p.text.length : 2600;
     if (m.tool_calls) n += JSON.stringify(m.tool_calls).length;
+    if (m.tool_call_id) n += String(m.tool_call_id).length;
   }
-  return Math.ceil(n / 2);
+  return Math.ceil(n / 2.5);
+}
+
+// 从消息链尾部取最近一条持久化的真实用量: 服务端每轮都把上游回报的 usage 钉在 assistant 节点上
+function usageFrom(msgs) {
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (msgs[i]._usage) return msgs[i]._usage;
+  }
+  return null;
+}
+
+// 磁盘快照归一: 主 system 丢弃, 压缩交接单按正文前缀认回来并补上 is_compact
+function normalizeMsgs(list) {
+  return list
+    .map((m) => (m.role === "system" && String(m.content || "").startsWith("[系统通知] 本会话上下文已达阈值") ? {...m, is_compact: true} : m))
+    .filter((m) => m.role !== "system" || m.is_compact);
+}
+
+// 消息数组指纹: 条数 + 末条 id 与正文长度, 用来判断磁盘上是否又落了新事件
+function msgSig(msgs) {
+  const m = msgs[msgs.length - 1];
+  if (!m) return "0";
+  const c = typeof m.content === "string" ? m.content.length : JSON.stringify(m.content || "").length;
+  return `${msgs.length}|${m.id || ""}|${c}`;
 }
 
 // 取首轮用户指令: 已压缩过就沿用交接单里记下的原文, 否则取 messages 里第一条 user 的正文
@@ -642,19 +674,22 @@ async function preCompress() {
   const curSrv = (cfg["llm-servers"] || []).find((x) => x.id === serverEl.value);
   const nCtx = Number(curSrv?.["n-ctx"] || cfg["default-n-ctx"]) || 0;
   const ratio = Number(cfg["compact-ratio"]) || 0.8;
-  const prev = lastUsage ? (lastUsage.prompt_tokens || 0) + (lastUsage.completion_tokens || 0) : 0;
-  const used = Math.max(prev, estimateTokens(messages));
+  // 有真实用量就用真实用量, 只有全新对话或极早期没有 _usage 的会话才退回估算
+  const used = lastUsage && lastUsage.prompt_tokens !== undefined
+    ? (lastUsage.prompt_tokens || 0) + (lastUsage.completion_tokens || 0)
+    : estimateTokens(messages);
   if (!nCtx || used < nCtx * ratio) return;
 
-  // 第一级: 折叠最老的工具结果, 按 2 字符/token 粗估, 省够了就不惊动模型
+  // 第一级: 折叠最老的工具结果, 按 2.5 字符/token 粗估, 省够了就不惊动模型
   const {n, saved} = foldOldToolResults();
-  let note = n ? `已折叠 ${n} 条早期工具结果` : "无可折叠的早期工具结果";
+  let note = n ? `已折叠 ${n} 条早期工具结果` : "";
 
   // 第二级: 仍超限就在 user 边界切掉最近 3 轮之前的历史, 让模型压成交接摘要; 摘要失败就退化为直接截断
-  if (used - saved / 2 >= nCtx * ratio) {
+  if (used - saved / 2.5 >= nCtx * ratio) {
     let cut = -1;
     for (let keep = 3; keep > 0 && cut <= 0; keep--) cut = recentCut(messages, keep);
-    if (cut > 0) {
+    // cut 落在交接单上时已无正文可压, 再压只会拿交接单去生成交接单, 必须跳过
+    if (cut > 1) {
       const goal = firstUserText();
       const tail = messages.slice(cut);
       const prompts = tail.filter((m) => m.role === "user")
@@ -675,6 +710,9 @@ async function preCompress() {
       usageEl.textContent = fmtUsage(lastUsage);
     }
   }
+
+  // 两级都没真正动到东西(典型是刚压完又刷新, 真实用量还是压前那个大数)就别发假回执, 也别白落一次盘
+  if (!note) return;
 
   chat.textContent = "";
   messages.forEach(history);
@@ -934,6 +972,8 @@ async function run() {
         retry
       }),
     });
+    // 后端以 409 挡住同一会话的并发轮次, 必须显式报出来, 不能当成空流静默收场
+    if (!resp.ok) throw new Error(`chat ${resp.status} ${await resp.text()}`);
     await readSSE(resp, (ev) => paint(ev, st));
   } catch (e) {
     add("err", String(e));
@@ -1041,6 +1081,73 @@ function history(m) {
   }
 }
 
+let watchTimer = null;
+let watchHint = null;
+let watchOn = false;
+
+// 后台同步提示条: 有文字就显示, 传空就隐藏; 元素首次用到才建, 不占静态页面结构
+function setWatchHint(text) {
+  if (!watchHint) {
+    watchHint = document.createElement("div");
+    watchHint.id = "watch-hint";
+    document.getElementById("bar").appendChild(watchHint);
+  }
+  watchHint.textContent = text || "";
+  if (text) watchHint.classList.remove("hidden");
+  else watchHint.classList.add("hidden");
+}
+
+// 页面恢复后探测该会话后台是否仍在生成: 是则锁住发送、每 1.5s 拉磁盘快照增量重绘, 结束后解锁并回填真实用量
+function watchActive(name) {
+  if (!name) return;
+  if (watchTimer) clearInterval(watchTimer);
+  watchOn = false;
+  const sync = async () => {
+    const data = await (await fetch("/conversation/" + name, {cache: "no-store"})).json();
+    const fresh = normalizeMsgs(data.messages || []);
+    if (msgSig(fresh) === msgSig(messages)) return;
+    messages = fresh;
+    currentId = messages.length ? messages[messages.length - 1].id || null : null;
+    chat.textContent = "";
+    messages.forEach(history);
+    chat.scrollTop = chat.scrollHeight;
+    loadGraph();
+  };
+  const tick = async () => {
+    let st;
+    try {
+      st = await (await fetch("/status/" + name, {cache: "no-store"})).json();
+    } catch (e) {
+      return;
+    }
+    if (st.busy) {
+      watchOn = true;
+      busy = true;
+      sendBtn.disabled = true;
+      setWatchHint("⏳ 后台仍在生成中，正在自动同步最新进度...");
+      try {
+        await sync();
+      } catch (e) {}
+      return;
+    }
+    clearInterval(watchTimer);
+    watchTimer = null;
+    if (!watchOn) return;
+    // 已结束: 补最后一次同步, 解锁界面, 并用磁盘上的真实 _usage 回填底栏
+    watchOn = false;
+    try {
+      await sync();
+    } catch (e) {}
+    setWatchHint("");
+    busy = false;
+    sendBtn.disabled = false;
+    lastUsage = usageFrom(messages);
+    usageEl.textContent = lastUsage ? fmtUsage(lastUsage) : "";
+  };
+  watchTimer = setInterval(tick, 1500);
+  tick();
+}
+
 // 打开页面先要回磁盘上的对话: 列名字取最新的一个, 没有就新建; 读不到必须报错, 不能装成空对话
 async function restore() {
   let names = [];
@@ -1058,9 +1165,7 @@ async function restore() {
       add("err", "conversation unreadable " + (data.error || resp.status));
       return;
     }
-    messages = (data.messages || [])
-      .map((m) => (m.role === "system" && String(m.content || "").startsWith("[系统通知] 本会话上下文已达阈值") ? {...m, is_compact: true} : m))
-      .filter((m) => m.role !== "system" || m.is_compact);
+    messages = normalizeMsgs(data.messages || []);
   } catch (e) {
     add("err", "conversation unreadable " + e);
     return;
@@ -1069,7 +1174,11 @@ async function restore() {
   if (messages.length) {
     currentId = messages[messages.length - 1].id || null;
   }
+  // 刷新后第一件事是把上一轮真实用量接回来, 有它就绝不再走估算
+  lastUsage = usageFrom(messages);
+  usageEl.textContent = lastUsage ? fmtUsage(lastUsage) : "";
   await loadGraph();
+  watchActive(convo);
 }
 
 // 系统提示由 AGENTS.md 与启动时遍历的技能清单拼接而成, 发送时作为首条 system 消息
@@ -1221,6 +1330,8 @@ newBranchBtn.onclick = () => {
   sessionRecords = [];
   stagedImages = [];
   stagedFiles = [];
+  lastUsage = null;
+  usageEl.textContent = "";
   renderPreview();
   chat.textContent = "";
   graphEl.textContent = "";
