@@ -480,10 +480,9 @@ function fold(cls, title, body, parent) {
   return pre;
 }
 
-// 切分 "技能名 参数JSON"
-function showCall(text) {
-  const i = text.indexOf(" ");
-  fold("call", "call " + (i < 0 ? text : text.slice(0, i)), i < 0 ? "" : text.slice(i + 1));
+// 工具调用折叠块
+function showCall(name, args) {
+  fold("call", "call " + name, args || "");
 }
 
 // usage 单行显示
@@ -816,7 +815,7 @@ function paint(ev, st) {
     st.bubble = null;
     st.raw = "";
     st.think = null;
-    if (ev.type === "call") showCall(ev.text);
+    if (ev.type === "call") showCall(ev.text.name, ev.text.arguments);
     else fold("result", "result", ev.text);
   } else if (ev.type === "usage") {
     lastUsage = ev.text;
@@ -987,7 +986,7 @@ function history(m) {
   if (m.reasoning_content) bindEditable(fold("think", "thinking", m.reasoning_content), m, "reasoning_content");
   if (m.role === "user") bindEditable(add("me", m.content), m, "content");
   else if (m.role === "tool") fold("result", "result", m.content);
-  else if (m.tool_calls) for (const c of m.tool_calls) showCall(c.function.name + " " + (c.function.arguments || "{}"));
+  else if (m.tool_calls) for (const c of m.tool_calls) showCall(c.function.name, c.function.arguments || "{}");
   else if (m.content) {
     const el = add("bot");
     renderMarkdown(el, m.content);

@@ -213,7 +213,7 @@ def round_events(messages, effort=None, server=None, model=None, path=None, name
             yield ev
         for c in calls:
             fn = c["function"]
-            yield ("call", f"{fn['name']} {fn['arguments'] or '{}'}")
+            yield ("call", {"name": fn["name"], "arguments": fn["arguments"] or "{}"})
             msg = do_call(runs, c)
             tid = f"m_{time.time_ns()}"
             msg["id"] = tid
