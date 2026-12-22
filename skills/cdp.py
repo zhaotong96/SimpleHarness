@@ -18,49 +18,49 @@ desc = {
     "action": {
         "type": "string",
         "enum": ["navigate", "eval", "click", "type", "screenshot", "tabs", "new_tab", "close_tab", "raw"],
-        "description": "CDP action to perform.",
+        "description": "CDP action.",
         "default": "eval"
     },
     "url": {
         "type": "string",
-        "description": "URL to navigate to or open in a new tab.",
+        "description": "URL to navigate or open.",
         "default": ""
     },
     "expression": {
         "type": "string",
-        "description": "JavaScript expression to evaluate on the active page.",
+        "description": "JS expression to evaluate.",
         "default": ""
     },
     "selector": {
         "type": "string",
-        "description": "CSS selector of element to click, type into, or inspect.",
+        "description": "Target element selector.",
         "default": ""
     },
     "text": {
         "type": "string",
-        "description": "Text to type into the target element.",
+        "description": "Text to type.",
         "default": ""
     },
     "tab_id": {
         "type": "string",
-        "description": "Target tab ID (optional, defaults to active page tab).",
+        "description": "Target tab ID (default active).",
         "default": ""
     },
     "method": {
         "type": "string",
-        "description": "Raw CDP method name (e.g. Page.captureScreenshot, DOM.getDocument) when action='raw'.",
+        "description": "Raw CDP method for action='raw'.",
         "default": ""
     },
     "params_json": {
         "type": "string",
-        "description": "JSON string of parameters for raw CDP method call.",
+        "description": "JSON params for raw call.",
         "default": "{}"
     },
     "required": ["action"]
 }
 
 class SimpleWebSocket:
-    """Minimal RFC 6455 WebSocket client using pure Python standard library."""
+    """Minimal RFC 6455 WebSocket client."""
     def __init__(self, ws_url):
         u = urllib.parse.urlparse(ws_url)
         host = u.hostname

@@ -1,38 +1,33 @@
-
-// 全屏图片灯箱 (Lightbox)
+// 灯箱
 const lightbox = document.createElement("div");
 lightbox.id = "lightbox";
 lightbox.className = "hidden";
 lightbox.innerHTML = `<img id="lightbox-img" alt="enlarged view"><button id="lightbox-close">&times;</button>`;
 document.body.appendChild(lightbox);
-
 const lightboxImg = lightbox.querySelector("#lightbox-img");
 const lightboxClose = lightbox.querySelector("#lightbox-close");
 
+// 打开灯箱
 function openLightbox(src) {
   if (!src) return;
   lightboxImg.src = src;
   lightbox.classList.remove("hidden");
 }
 
+// 关闭灯箱
 function closeLightbox() {
   lightbox.classList.add("hidden");
   lightboxImg.src = "";
 }
 
 lightbox.onclick = (e) => {
-  if (e.target === lightbox || e.target === lightboxClose || e.target === lightboxImg) {
-    closeLightbox();
-  }
+  if (e.target === lightbox || e.target === lightboxClose || e.target === lightboxImg) closeLightbox();
 };
-
 window.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !lightbox.classList.contains("hidden")) {
-    closeLightbox();
-  }
+  if (e.key === "Escape" && !lightbox.classList.contains("hidden")) closeLightbox();
 });
 
-// 会话状态就是 messages 一个数组, 每次请求全量带上; 存哪个文件、叫什么名、要不要新建, 全在这里决定
+// 会话状态: messages 全量发送, 文件与命名在此决定
 const chat = document.getElementById("chat");
 const sysBox = document.getElementById("sys");
 const input = document.getElementById("input");
@@ -45,6 +40,12 @@ const previewEl = document.getElementById("preview");
 const fileInput = document.getElementById("file");
 const graphEl = document.getElementById("graph");
 const newBranchBtn = document.getElementById("new-branch-btn");
+// 图谱布局与分支色盘由 CSS 提供, JS 只读
+const rootStyle = getComputedStyle(document.documentElement);
+const BRANCH_COLORS = rootStyle.getPropertyValue("--branch-colors").trim().split(/\s+/);
+const ROW_H = parseFloat(rootStyle.getPropertyValue("--row-h"));
+const LANE_W = parseFloat(rootStyle.getPropertyValue("--lane-w"));
+const PAD_L = parseFloat(rootStyle.getPropertyValue("--pad-l"));
 let currentId = null;
 let sessionRecords = [];
 let stagedImages = [];
@@ -55,7 +56,7 @@ let systemPrompt = "";
 let lastUsage = null;
 let busy = false;
 
-// 常用文本文件后缀与 Markdown 语言标识映射
+// 后缀 → 语言
 function getCodeLang(name) {
   const ext = (name.split(".").pop() || "").toLowerCase();
   const map = {
@@ -71,21 +72,21 @@ function getCodeLang(name) {
   return map[ext] || ext || "text";
 }
 
-// 格式化文件字节尺寸
+// 字节尺寸
 function fmtSize(bytes) {
   if (bytes < 1024) return bytes + "B";
   if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + "KB";
   return (bytes / (1024 * 1024)).toFixed(1) + "MB";
 }
 
-// 新对话名: 本地时间戳, 定长且字典序即时间序, 所以服务端只需按名字排序
+// 时间戳对话名, 字典序即时间序
 function newName() {
   const d = new Date();
   const p = (n, w) => String(n).padStart(w || 2, "0");
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}-${p(d.getMilliseconds(), 3)}`;
 }
 
-// 渲染消息内容: 支持纯文本字符串或包含文本与 image_url 的 parts 数组
+// 渲染内容: 字符串或 text/image_url parts
 function renderContent(el, content) {
   if (typeof content === "string") {
     el.textContent = content;
@@ -100,7 +101,6 @@ function renderContent(el, content) {
         const img = document.createElement("img");
         img.src = part.image_url?.url || "";
         img.className = "chat-img";
-        img.style.cursor = "zoom-in";
         img.title = "点击放大查看";
         img.onclick = () => openLightbox(img.src);
         el.appendChild(img);
@@ -109,7 +109,7 @@ function renderContent(el, content) {
   }
 }
 
-// 渲染待发送附件的预览列表 (缩略图与文本文件标签)
+// 渲染附件预览
 function renderPreview() {
   previewEl.textContent = "";
   stagedImages.forEach((url, i) => {
@@ -150,11 +150,11 @@ function renderPreview() {
   });
 }
 
-// 读取并暂存文本或图片文件
+// 暂存文件
 function stageFile(file) {
   if (!file) return;
+  const reader = new FileReader();
   if (file.type.startsWith("image/")) {
-    const reader = new FileReader();
     reader.onload = (e) => {
       stagedImages.push(e.target.result);
       renderPreview();
@@ -162,7 +162,6 @@ function stageFile(file) {
     reader.readAsDataURL(file);
     return;
   }
-  const reader = new FileReader();
   reader.onload = (e) => {
     stagedFiles.push({
       name: file.name,
@@ -175,12 +174,23 @@ function stageFile(file) {
   reader.readAsText(file, "utf-8");
 }
 
-// 读取图片文件转为 Base64 Data URL (兼容别名)
-function stageImageFile(file) {
-  stageFile(file);
+// 全量重绘
+function redraw() {
+  chat.textContent = "";
+  messages.forEach(history);
+  chat.scrollTop = chat.scrollHeight;
 }
 
-// 从服务端加载只追加账本流, 回放其中追加的编辑事件并构建分支图谱
+// 保存工作态快照
+function saveCheckout(body) {
+  return fetch("/checkout/" + convo, {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(body)
+  });
+}
+
+// 加载账本, 回放编辑, 建图谱
 async function loadGraph() {
   if (!convo) return;
   try {
@@ -198,26 +208,22 @@ async function loadGraph() {
         byId.get(e.edit_id)[e.field] = e.value;
       }
     }
-    if (!currentId && sessionRecords.length) {
-      currentId = sessionRecords[sessionRecords.length - 1].id;
-    }
+    if (!currentId && sessionRecords.length) currentId = sessionRecords.at(-1).id;
     renderGraph();
   } catch (e) {}
 }
 
-// 切换检出至指定历史节点, 从账本重建祖先路径并在前端重绘; 用量随节点恢复为该节点当时的真实消耗
+// 检出节点: 重建祖先链, 恢复用量
 async function checkout(targetId) {
   if (!targetId) return;
   const nodeMap = new Map(sessionRecords.map((m) => [m.id, m]));
   if (!nodeMap.has(targetId)) return;
-
   const chain = [];
   let curr = nodeMap.get(targetId);
   while (curr) {
     chain.unshift(curr);
     curr = curr.parent ? nodeMap.get(curr.parent) : null;
   }
-
   messages = chain.filter((m) => m.role !== "system").map((m) => {
     const copy = {...m};
     delete copy.server;
@@ -226,7 +232,7 @@ async function checkout(targetId) {
     return copy;
   });
   currentId = targetId;
-  // 用量跟着节点走: 目标节点或它最近一个带 _usage 的祖先, 一条都没有才留空交给估算兜底
+  // 取节点或最近祖先的 _usage
   lastUsage = null;
   for (let n = nodeMap.get(targetId); n; n = n.parent ? nodeMap.get(n.parent) : null) {
     if (n._usage) {
@@ -235,23 +241,14 @@ async function checkout(targetId) {
     }
   }
   usageEl.textContent = lastUsage ? fmtUsage(lastUsage) : "";
-
-  chat.textContent = "";
-  messages.forEach(history);
-  chat.scrollTop = chat.scrollHeight;
-
+  redraw();
   try {
-    await fetch("/checkout/" + convo, {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({messages})
-    });
+    await saveCheckout({messages});
   } catch (e) {}
-
   renderGraph();
 }
 
-// 渲染分支图谱节点列表: 计算泳道、分支着色、贝塞尔连接线与 SourceGit 风格树状图
+// 渲染分支图谱
 function renderGraph() {
   graphEl.textContent = "";
   if (!sessionRecords || !sessionRecords.length) return;
@@ -259,7 +256,7 @@ function renderGraph() {
   const nodes = sessionRecords.filter((m) => m.role !== "system");
   if (!nodes.length) return;
 
-  // 确保所有节点具备有效 id 与 parent
+  // 补齐 id 与 parent
   nodes.forEach((m, i) => {
     if (!m.id) m.id = "m_legacy_" + i;
     if (!m.parent && i > 0) m.parent = nodes[i - 1].id;
@@ -268,7 +265,7 @@ function renderGraph() {
   const nodeMap = new Map(nodes.map((m) => [m.id, m]));
   const idToIdx = new Map(nodes.map((m, i) => [m.id, i]));
 
-  // 追踪当前检出节点的祖先链 (用于高亮活跃路径)
+  // 祖先链
   const activeChainIds = new Set();
   let curr = currentId ? nodeMap.get(currentId) : null;
   while (curr) {
@@ -276,7 +273,7 @@ function renderGraph() {
     curr = curr.parent ? nodeMap.get(curr.parent) : null;
   }
 
-  // 构建父子拓扑映射
+  // 父子拓扑
   const childrenMap = new Map();
   for (const m of nodes) {
     const pid = m.parent || "root";
@@ -284,7 +281,7 @@ function renderGraph() {
     childrenMap.get(pid).push(m.id);
   }
 
-  // 1. 识别分支 (Branch Detection)
+  // 1. 识别分支
   const branchOfNode = new Map();
   let nextBranchId = 0;
 
@@ -303,7 +300,7 @@ function renderGraph() {
     }
   }
 
-  // 2. 计算各分支生命周期区间 [startIdx, endIdx] (startIdx 取父节点索引以确保分叉点预先占用泳道)
+  // 2. 分支区间, 起点取父索引以预占泳道
   const branchSpans = new Map();
   for (let i = 0; i < nodes.length; i++) {
     const m = nodes[i];
@@ -318,7 +315,7 @@ function renderGraph() {
     }
   }
 
-  // 3. 贪心区间着色算法分配泳道 (Lane Allocation)
+  // 3. 贪心分配泳道
   const laneOfBranch = new Map();
   const sortedBranches = Array.from(branchSpans.entries()).sort((a, b) => a[1][0] - b[1][0]);
 
@@ -335,37 +332,16 @@ function renderGraph() {
     laneOfBranch.set(bId, lane);
   }
 
-  // SourceGit 经典分支色盘
-  const BRANCH_COLORS = [
-    "#4a90e2", // 0: 经典蓝
-    "#50b870", // 1: 翡翠绿
-    "#f59e0b", // 2: 暖琥珀
-    "#a855f7", // 3: 紫罗兰
-    "#06b6d4", // 4: 湖蓝青
-    "#f43f5e", // 5: 珊瑚红
-    "#ec4899", // 6: 霓虹粉
-    "#14b8a6", // 7: 薄荷绿
-    "#84cc16", // 8: 鲜柠檬
-    "#eab308"  // 9: 暖金
-  ];
-
-  const ROW_H = 26;
-  const LANE_W = 16;
-  const PAD_L = 14;
-
-  let maxLane = 0;
-  for (const l of laneOfBranch.values()) {
-    if (l > maxLane) maxLane = l;
-  }
+  const maxLane = Math.max(0, ...laneOfBranch.values());
   const svgWidth = PAD_L + (maxLane + 1) * LANE_W + 8;
   const totalHeight = nodes.length * ROW_H;
 
-  // 4. 绘制内联 SVG 泳道图谱画布
+  // 4. 绘 SVG 泳道
   const svgNS = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(svgNS, "svg");
   svg.setAttribute("class", "graph-svg-canvas");
-  svg.setAttribute("width", String(svgWidth));
-  svg.setAttribute("height", String(totalHeight));
+  graphEl.style.setProperty("--svg-w", `${svgWidth}px`);
+  graphEl.style.setProperty("--graph-h", `${totalHeight}px`);
 
   for (let i = 0; i < nodes.length; i++) {
     const m = nodes[i];
@@ -384,8 +360,6 @@ function renderGraph() {
     const cy = i * ROW_H + ROW_H / 2;
 
     const isActiveEdge = activeChainIds.has(m.id) && activeChainIds.has(pid);
-    const strokeWidth = isActiveEdge ? "2.5" : "1.8";
-    const opacity = isActiveEdge ? "1" : "0.45";
 
     const path = document.createElementNS(svgNS, "path");
     if (px === cx) {
@@ -398,17 +372,14 @@ function renderGraph() {
         path.setAttribute("d", `M ${px} ${py} C ${px} ${py + 13}, ${cx} ${yCurveEnd - 10}, ${cx} ${yCurveEnd} L ${cx} ${cy}`);
       }
     }
-    path.setAttribute("stroke", color);
-    path.setAttribute("stroke-width", strokeWidth);
-    path.setAttribute("stroke-linecap", "round");
-    path.setAttribute("opacity", opacity);
-    path.setAttribute("fill", "none");
+    path.setAttribute("class", "graph-edge" + (isActiveEdge ? " active" : ""));
+    path.style.setProperty("--branch-color", color);
     svg.appendChild(path);
   }
 
   graphEl.appendChild(svg);
 
-  // 5. 渲染各节点行
+  // 5. 渲染节点行
   for (let i = 0; i < nodes.length; i++) {
     const m = nodes[i];
     const isCurrent = m.id === currentId;
@@ -420,17 +391,14 @@ function renderGraph() {
 
     const row = document.createElement("div");
     row.className = "graph-node" + (isCurrent ? " checked-out" : inPath ? " in-path" : "");
-    row.style.height = `${ROW_H}px`;
+    row.style.setProperty("--branch-color", color);
 
     const spacer = document.createElement("div");
     spacer.className = "graph-spacer";
-    spacer.style.width = `${svgWidth}px`;
 
     const dot = document.createElement("span");
     dot.className = "graph-dot";
-    dot.style.left = `${dotX - 4}px`;
-    dot.style.backgroundColor = color;
-    dot.style.color = color;
+    dot.style.left = `${dotX}px`;
     spacer.appendChild(dot);
 
     const roleTag = document.createElement("span");
@@ -447,7 +415,6 @@ function renderGraph() {
       preview = "call " + m.tool_calls.map((c) => c.function?.name).join(", ");
     }
     if (!preview) preview = m.role || "msg";
-    if (preview.length > 20) preview = preview.slice(0, 20) + "...";
 
     const text = document.createElement("span");
     text.className = "graph-text";
@@ -466,7 +433,7 @@ function renderGraph() {
   }
 }
 
-// 往对话区追加一个普通消息块, 返回元素本身便于继续往里加字
+// 追加消息块
 function add(cls, content) {
   const el = document.createElement("div");
   el.className = cls;
@@ -476,7 +443,7 @@ function add(cls, content) {
   return el;
 }
 
-// 追加一个默认收起的块, thinking / 工具结果 / 系统提示用它; 返回内部 pre 便于流式追加
+// 追加折叠块, 返回 pre
 function fold(cls, title, body, parent) {
   const box = document.createElement("details");
   box.className = cls;
@@ -486,7 +453,7 @@ function fold(cls, title, body, parent) {
   pre.textContent = body || "";
   box.append(sum, pre);
 
-  // 若结果包含截图路径 /screenshots/*.png，自动附带缩略图并支持点击放大
+  // 截图结果附带缩略图
   if (cls === "result" && body) {
     const match = body.match(/\/screenshots\/[a-zA-Z0-9_\-\.]+\.png/);
     if (match) {
@@ -513,19 +480,19 @@ function fold(cls, title, body, parent) {
   return pre;
 }
 
-// call 文本形如 "技能名 参数JSON"; 技能名来自文件名不含空格, 故按首个空格切
+// 切分 "技能名 参数JSON"
 function showCall(text) {
   const i = text.indexOf(" ");
   fold("call", "call " + (i < 0 ? text : text.slice(0, i)), i < 0 ? "" : text.slice(i + 1));
 }
 
-// 把 usage 折成一行: 上下文占用 + 本次生成 / 上限 · tok/s
+// usage 单行显示
 function fmtUsage(u) {
   if (u.prompt_tokens === undefined) return "";
   return `${u.prompt_tokens}+${u.completion_tokens} / ${u.n_ctx}` + (u.tps ? ` · ${u.tps} tok/s` : "");
 }
 
-// 折叠最老 keep 条之外的超长工具结果, 返回折叠条数与节省字符; 只改工作态, 账本原文不动
+// 折叠旧工具结果, 只改工作态
 function foldOldToolResults(keep = 6, maxChars = 240) {
   const idx = [];
   messages.forEach((m, i) => { if (m.role === "tool") idx.push(i); });
@@ -540,7 +507,7 @@ function foldOldToolResults(keep = 6, maxChars = 240) {
   return {n, saved};
 }
 
-// 读一条 SSE 流, 逐个事件交给回调
+// 读 SSE 流
 async function readSSE(resp, onEvent) {
   const reader = resp.body.getReader();
   const dec = new TextDecoder();
@@ -558,7 +525,7 @@ async function readSSE(resp, onEvent) {
   }
 }
 
-// 让模型把一段历史压成交接摘要: 走 /chat 的 no_tools 单轮透传并关思考, 超过 limit 字符只留首尾, 失败返回空串
+// 压历史为交接摘要: no_tools 单轮, 超限留首尾, 失败返回空串
 async function summarizeHistory(msgs, limit) {
   let transcript = msgs.map((m) => {
     if (m.tool_calls) {
@@ -604,8 +571,7 @@ async function summarizeHistory(msgs, limit) {
   }
 }
 
-// 粗估一次真实上行载荷的 token 量: 与 cleanMsgs 同构, 只算真正发出去的 role/content/tool_calls/tool_call_id,
-// 历史 reasoning_content 已被 cleanMsgs 剥掉故不计, 图片每张折 2600 字符, 整体按 2.5 字符/token 折算
+// 粗估 token: 图片 2600 字符, 2.5 字符/token
 function estimateTokens(msgs) {
   let n = systemPrompt ? systemPrompt.length : 0;
   for (const m of msgs) {
@@ -617,7 +583,7 @@ function estimateTokens(msgs) {
   return Math.ceil(n / 2.5);
 }
 
-// 从消息链尾部取最近一条持久化的真实用量: 服务端每轮都把上游回报的 usage 钉在 assistant 节点上
+// 最近真实用量
 function usageFrom(msgs) {
   for (let i = msgs.length - 1; i >= 0; i--) {
     if (msgs[i]._usage) return msgs[i]._usage;
@@ -625,14 +591,14 @@ function usageFrom(msgs) {
   return null;
 }
 
-// 磁盘快照归一: 主 system 丢弃, 压缩交接单按正文前缀认回来并补上 is_compact
+// 快照归一: 丢主 system, 认回交接单
 function normalizeMsgs(list) {
   return list
     .map((m) => (m.role === "system" && String(m.content || "").startsWith("[系统通知] 本会话上下文已达阈值") ? {...m, is_compact: true} : m))
     .filter((m) => m.role !== "system" || m.is_compact);
 }
 
-// 消息数组指纹: 条数 + 末条 id 与正文长度, 用来判断磁盘上是否又落了新事件
+// 消息指纹
 function msgSig(msgs) {
   const m = msgs[msgs.length - 1];
   if (!m) return "0";
@@ -640,7 +606,7 @@ function msgSig(msgs) {
   return `${msgs.length}|${m.id || ""}|${c}`;
 }
 
-// 取首轮用户指令: 已压缩过就沿用交接单里记下的原文, 否则取 messages 里第一条 user 的正文
+// 首轮指令
 function firstUserText() {
   const c = messages.find((m) => m.is_compact);
   if (c) return c.first_user;
@@ -650,7 +616,7 @@ function firstUserText() {
   return text.slice(0, 800) || "(无)";
 }
 
-// 从尾部往前数第 keep 条 user 的下标, 作为"保留最近 keep 轮"的切点; 不足 keep 轮返回 -1
+// 尾部第 keep 条 user 的下标
 function recentCut(msgs, keep) {
   let n = 0;
   for (let i = msgs.length - 1; i >= 0; i--) {
@@ -659,11 +625,10 @@ function recentCut(msgs, keep) {
   return -1;
 }
 
-// 发送前压缩: 按当前服务器节点 n-ctx(缺省回落 default-n-ctx) 与 config.json 的 compact-ratio 判定已用量是否超限, 超限就先折叠旧工具结果,
-// 仍超限则保留最近 3 轮完整对话, 把更早历史压成"压缩告知 + 首轮指令 + 交接摘要 + 近三轮指令"的 system 交接单
+// 发送前压缩: 超阈值先折叠, 仍超则留 3 轮并压成交接单
 async function preCompress() {
   if (!messages.length) return;
-  // 配置读不到必须报出来, 静默吞错会让 nCtx 归零而整条压缩链无声失效
+  // 配置读不到必须报错, 否则压缩链静默失效
   let cfg;
   try {
     cfg = await (await fetch("/config.json", {cache: "no-store"})).json();
@@ -674,21 +639,21 @@ async function preCompress() {
   const curSrv = (cfg["llm-servers"] || []).find((x) => x.id === serverEl.value);
   const nCtx = Number(curSrv?.["n-ctx"] || cfg["default-n-ctx"]) || 0;
   const ratio = Number(cfg["compact-ratio"]) || 0.8;
-  // 有真实用量就用真实用量, 只有全新对话或极早期没有 _usage 的会话才退回估算
+  // 有真实用量就用, 否则估算
   const used = lastUsage && lastUsage.prompt_tokens !== undefined
     ? (lastUsage.prompt_tokens || 0) + (lastUsage.completion_tokens || 0)
     : estimateTokens(messages);
   if (!nCtx || used < nCtx * ratio) return;
 
-  // 第一级: 折叠最老的工具结果, 按 2.5 字符/token 粗估, 省够了就不惊动模型
+  // 一级: 折叠旧工具结果
   const {n, saved} = foldOldToolResults();
   let note = n ? `已折叠 ${n} 条早期工具结果` : "";
 
-  // 第二级: 仍超限就在 user 边界切掉最近 3 轮之前的历史, 让模型压成交接摘要; 摘要失败就退化为直接截断
+  // 二级: 摘要压缩, 失败退化为截断
   if (used - saved / 2.5 >= nCtx * ratio) {
     let cut = -1;
     for (let keep = 3; keep > 0 && cut <= 0; keep--) cut = recentCut(messages, keep);
-    // cut 落在交接单上时已无正文可压, 再压只会拿交接单去生成交接单, 必须跳过
+    // 切点落在交接单上则跳过
     if (cut > 1) {
       const goal = firstUserText();
       const tail = messages.slice(cut);
@@ -705,61 +670,63 @@ async function preCompress() {
         `【最近三轮用户指令】\n${prompts}`;
       messages = [{id: "m_compact_" + Date.now(), parent: null, role: "system", is_compact: true, first_user: goal, content: banner}, ...tail];
       note = summary ? `已压缩前 ${cut} 条历史并锚定首轮与近三轮指令` : `已裁剪前 ${cut} 条历史并保留目标锚点`;
-      // 用量按压缩后的估算刷新, 否则下一轮还按压缩前的旧数字重复压缩
+      // 刷新用量, 避免重复压缩
       lastUsage = {prompt_tokens: estimateTokens(messages), completion_tokens: 0, n_ctx: nCtx};
       usageEl.textContent = fmtUsage(lastUsage);
     }
   }
 
-  // 两级都没真正动到东西(典型是刚压完又刷新, 真实用量还是压前那个大数)就别发假回执, 也别白落一次盘
+  // 没动到东西不发回执
   if (!note) return;
 
-  chat.textContent = "";
-  messages.forEach(history);
+  redraw();
   add("bot", `🗜️ 前置压缩完成（原用量 ${used} / ${nCtx}），${note}`);
 
-  // 只落工作态快照, 账本保持只追加不动
+  // 只落工作态快照, 账本不动
   if (!convo) return;
   try {
-    await fetch("/checkout/" + convo, {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({messages})
-    });
+    await saveCheckout({messages});
   } catch (e) {
   }
 }
 
-// 行内标记渲染: 代码、加粗、斜体, 纯 DOM 操作彻底免疫 XSS
+// 行内标记, 纯 DOM 免疫 XSS
 function renderInline(parent, text) {
-  const parts = text.split(/(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g);
-  for (const part of parts) {
+  for (const part of text.split(/(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g)) {
     if (!part) continue;
-    if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
-      const code = document.createElement("code");
-      code.textContent = part.slice(1, -1);
-      parent.appendChild(code);
-    } else if (part.startsWith("**") && part.endsWith("**") && part.length >= 4) {
-      const strong = document.createElement("strong");
-      strong.textContent = part.slice(2, -2);
-      parent.appendChild(strong);
-    } else if (part.startsWith("*") && part.endsWith("*") && part.length >= 2) {
-      const em = document.createElement("em");
-      em.textContent = part.slice(1, -1);
-      parent.appendChild(em);
-    } else {
+    const tag = part.startsWith("**") && part.endsWith("**") && part.length >= 4 ? "strong"
+      : part.startsWith("`") && part.endsWith("`") && part.length >= 2 ? "code"
+      : part.startsWith("*") && part.endsWith("*") && part.length >= 2 ? "em" : null;
+    if (!tag) {
       parent.appendChild(document.createTextNode(part));
+      continue;
     }
+    const el = document.createElement(tag);
+    el.textContent = part.slice(tag === "strong" ? 2 : 1, tag === "strong" ? -2 : -1);
+    parent.appendChild(el);
   }
 }
 
-// 块级 Markdown 渲染: 标题、代码块、列表、引用与段落, 全走 createElement/textContent
+// 渲染代码块
+function codeBlock(container, lang, lines) {
+  const pre = document.createElement("pre");
+  pre.className = "code-block";
+  if (lang) {
+    const badge = document.createElement("div");
+    badge.className = "code-lang";
+    badge.textContent = lang;
+    pre.appendChild(badge);
+  }
+  const code = document.createElement("code");
+  code.textContent = lines.join("\n");
+  pre.appendChild(code);
+  container.appendChild(pre);
+}
+
+// 块级 Markdown
 function renderMarkdown(container, text) {
   container.textContent = "";
-  const lines = text.split("\n");
-  let inCode = false, codeLang = "", codeLines = [];
-  let currentList = null;
-  let paraLines = [];
+  let inCode = false, codeLang = "", codeLines = [], currentList = null, paraLines = [];
 
   const flushPara = () => {
     if (!paraLines.length) return;
@@ -768,33 +735,18 @@ function renderMarkdown(container, text) {
     container.appendChild(p);
     paraLines = [];
   };
-
   const flushList = () => {
     currentList = null;
   };
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
+  for (const line of text.split("\n")) {
     if (inCode) {
       if (line.startsWith("```")) {
-        const pre = document.createElement("pre");
-        pre.className = "code-block";
-        if (codeLang) {
-          const badge = document.createElement("div");
-          badge.className = "code-lang";
-          badge.textContent = codeLang;
-          pre.appendChild(badge);
-        }
-        const code = document.createElement("code");
-        code.textContent = codeLines.join("\n");
-        pre.appendChild(code);
-        container.appendChild(pre);
+        codeBlock(container, codeLang, codeLines);
         inCode = false;
         codeLines = [];
         codeLang = "";
-      } else {
-        codeLines.push(line);
-      }
+      } else codeLines.push(line);
       continue;
     }
     if (line.startsWith("```")) {
@@ -814,8 +766,7 @@ function renderMarkdown(container, text) {
     if (hMatch) {
       flushPara();
       flushList();
-      const level = Math.min(5, hMatch[1].length + 2);
-      const h = document.createElement("h" + level);
+      const h = document.createElement("h" + Math.min(5, hMatch[1].length + 2));
       renderInline(h, hMatch[2]);
       container.appendChild(h);
       continue;
@@ -828,52 +779,27 @@ function renderMarkdown(container, text) {
       container.appendChild(bq);
       continue;
     }
-    const ulMatch = line.match(/^[\*\-]\s+(.*)$/);
-    if (ulMatch) {
+    const listMatch = line.match(/^[\*\-]\s+(.*)$/) || line.match(/^(\d+)\.\s+(.*)$/);
+    if (listMatch) {
       flushPara();
-      if (!currentList || currentList.tagName !== "UL") {
-        currentList = document.createElement("ul");
+      const tag = /^\d/.test(line) ? "OL" : "UL";
+      if (!currentList || currentList.tagName !== tag) {
+        currentList = document.createElement(tag.toLowerCase());
         container.appendChild(currentList);
       }
       const li = document.createElement("li");
-      renderInline(li, ulMatch[1]);
-      currentList.appendChild(li);
-      continue;
-    }
-    const olMatch = line.match(/^(\d+)\.\s+(.*)$/);
-    if (olMatch) {
-      flushPara();
-      if (!currentList || currentList.tagName !== "OL") {
-        currentList = document.createElement("ol");
-        container.appendChild(currentList);
-      }
-      const li = document.createElement("li");
-      renderInline(li, olMatch[2]);
+      renderInline(li, listMatch[listMatch.length - 1]);
       currentList.appendChild(li);
       continue;
     }
     flushList();
     paraLines.push(line);
   }
-
-  if (inCode) {
-    const pre = document.createElement("pre");
-    pre.className = "code-block";
-    if (codeLang) {
-      const badge = document.createElement("div");
-      badge.className = "code-lang";
-      badge.textContent = codeLang;
-      pre.appendChild(badge);
-    }
-    const code = document.createElement("code");
-    code.textContent = codeLines.join("\n");
-    pre.appendChild(code);
-    container.appendChild(pre);
-  }
+  if (inCode) codeBlock(container, codeLang, codeLines);
   flushPara();
 }
 
-// 服务端每条 SSE 事件按类型落到不同的块里; done 回来的数组滤掉主 system, 压缩交接单从前端工作态补回
+// SSE 事件落块; done 时补回交接单
 function paint(ev, st) {
   if (ev.type === "think") {
     if (!st.think) st.think = fold("think", "thinking", "");
@@ -886,43 +812,37 @@ function paint(ev, st) {
     st.raw += ev.text;
     renderMarkdown(st.bubble, st.raw);
     chat.scrollTop = chat.scrollHeight;
-  } else if (ev.type === "call") {
+  } else if (ev.type === "call" || ev.type === "result") {
     st.bubble = null;
     st.raw = "";
     st.think = null;
-    showCall(ev.text);
-  } else if (ev.type === "result") {
-    st.bubble = null;
-    st.raw = "";
-    st.think = null;
-    fold("result", "result", ev.text);
+    if (ev.type === "call") showCall(ev.text);
+    else fold("result", "result", ev.text);
   } else if (ev.type === "usage") {
     lastUsage = ev.text;
     usageEl.textContent = fmtUsage(ev.text);
   } else if (ev.type === "done") {
-    // 交接单只活在前端工作态: 发送时 cleanMsgs 剥掉了 is_compact, 服务端回显里认不出来, 必须从本地补回
+    // is_compact 被 cleanMsgs 剥掉, 必须本地补回
     const compactNode = messages.find((m) => m.is_compact);
     const nonSystem = ev.text.filter((m) => m.role !== "system");
     messages = compactNode ? [compactNode, ...nonSystem] : nonSystem;
-    if (messages.length) currentId = messages[messages.length - 1].id;
-    // 全量重绘: 以服务端权威 messages 重建所有气泡, 多工具中间气泡与旧轮次都绑到最新对象
-    chat.textContent = "";
-    messages.forEach(history);
-    chat.scrollTop = chat.scrollHeight;
+    if (messages.length) currentId = messages.at(-1).id;
+    // 全量重绘权威消息
+    redraw();
     loadGraph();
   } else if (ev.type === "error") {
     add("err", "error " + ev.text);
   }
 }
 
-// 首条 system 消息: OpenRouter 节点带 ephemeral 缓存标记, 复用它稳定的前缀缓存
+// 首条 system: OpenRouter 带缓存标记
 function systemMessage() {
-  const s = (cfgCache?.["llm-servers"] || []).find((x) => x.id === serverEl.value);
+  const s = serverById(serverEl.value);
   if (!/openrouter\.ai/.test(s?.host || "")) return {role: "system", content: systemPrompt};
   return {role: "system", content: [{type: "text", text: systemPrompt, cache_control: {type: "ephemeral"}}]};
 }
 
-// 发一轮对话: 先做发送前压缩, 有输入就追加新 user 节点; 无输入但历史非空时, 绝对原样重发当前 messages(不截断、不重绘)
+// 发一轮; 空输入则原样重发
 async function run() {
   const text = input.value.trim();
   const hasAttachment = stagedImages.length > 0 || stagedFiles.length > 0;
@@ -933,19 +853,12 @@ async function run() {
   await preCompress();
 
   if (!retry) {
-    let attachedText = "";
-    if (stagedFiles.length) {
-      attachedText = stagedFiles.map((f) => `[附加文件: ${f.name}]\n\`\`\`${f.lang}\n${f.text}\n\`\`\``).join("\n\n");
-    }
+    const attachedText = stagedFiles.map((f) => `[附加文件: ${f.name}]\n\`\`\`${f.lang}\n${f.text}\n\`\`\``).join("\n\n");
     const combinedText = [attachedText, text].filter(Boolean).join("\n\n");
-
     let userContent = combinedText;
     if (stagedImages.length) {
-      const parts = [];
-      if (combinedText) parts.push({type: "text", text: combinedText});
-      for (const url of stagedImages) {
-        parts.push({type: "image_url", image_url: {url}});
-      }
+      const parts = stagedImages.map((url) => ({type: "image_url", image_url: {url}}));
+      if (combinedText) parts.unshift({type: "text", text: combinedText});
       userContent = parts;
     }
     stagedImages = [];
@@ -958,7 +871,7 @@ async function run() {
     add("me", userContent);
     input.value = "";
   }
-  // 请求体结构: 主 system(AGENTS.md+技能清单) -> 压缩交接单(若有, 固定在 messages[0]) -> 最近对话 -> 新提问
+  // 主 system -> 交接单 -> 对话 -> 新提问
   const st = {bubble: null, think: null, raw: ""};
   try {
     const cleanMsgs = messages.map(({role, content, tool_calls, tool_call_id}) => {
@@ -971,7 +884,7 @@ async function run() {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({
-        messages: [systemMessage()].concat(cleanMsgs),
+        messages: [systemMessage(), ...cleanMsgs],
         effort: effortEl.value,
         conversation: convo,
         server: serverEl.value,
@@ -979,7 +892,7 @@ async function run() {
         retry
       }),
     });
-    // 后端以 409 挡住同一会话的并发轮次, 必须显式报出来, 不能当成空流静默收场
+    // 409 并发拦截必须报出
     if (!resp.ok) throw new Error(`chat ${resp.status} ${await resp.text()}`);
     await readSSE(resp, (ev) => paint(ev, st));
   } catch (e) {
@@ -989,10 +902,10 @@ async function run() {
   sendBtn.disabled = false;
 }
 
-// 绑定单击原位编辑: 支持正文 content 或思考 reasoning_content, 兼容图文混合数组
+// 单击编辑正文或思考
 function bindEditable(el, msg, field = "content") {
   if (!el || !msg) return;
-  el.style.cursor = "pointer";
+  el.classList.add("editable");
   el.title = "单击编辑内容";
   el.onclick = (e) => {
     if (busy || el.dataset.editing || window.getSelection().toString()) return;
@@ -1012,10 +925,9 @@ function bindEditable(el, msg, field = "content") {
     const ta = document.createElement("textarea");
     ta.className = "edit-ta";
     ta.value = origText;
-    ta.style.cssText = "width:100%;min-height:80px;box-sizing:border-box;font:inherit;padding:6px;border-radius:6px;";
 
     const bar = document.createElement("div");
-    bar.style.cssText = "display:flex;gap:6px;justify-content:flex-end;margin-top:6px;";
+    bar.className = "edit-bar";
 
     const okBtn = document.createElement("button");
     okBtn.textContent = "✓";
@@ -1046,11 +958,7 @@ function bindEditable(el, msg, field = "content") {
       renderGraph();
       if (convo) {
         try {
-          const resp = await fetch("/checkout/" + convo, {
-            method: "POST",
-            headers: {"Content-Type": "application/json"},
-            body: JSON.stringify({messages, edit_id: msg.id, field, value: msg[field]})
-          });
+          const resp = await saveCheckout({messages, edit_id: msg.id, field, value: msg[field]});
           if (!resp.ok) throw new Error(resp.status);
         } catch (err) {
           add("err", "保存修改失败: " + err);
@@ -1070,11 +978,10 @@ function bindEditable(el, msg, field = "content") {
     el.textContent = "";
     el.appendChild(wrap);
     ta.focus();
-    ta.style.height = Math.min(400, Math.max(80, ta.scrollHeight + 4)) + "px";
   };
 }
 
-// 把磁盘恢复出来的一条消息画成与实时流一致的样式, 压缩交接单画成折叠块, 正文与思考块可单击编辑
+// 按消息类型绘制历史气泡, 可编辑
 function history(m) {
   if (m.is_compact) return fold("system", "🗜️ 上下文压缩交接摘要（点击展开）", m.content);
   if (m.reasoning_content) bindEditable(fold("think", "thinking", m.reasoning_content), m, "reasoning_content");
@@ -1092,7 +999,7 @@ let watchTimer = null;
 let watchHint = null;
 let watchOn = false;
 
-// 后台同步提示条: 有文字就显示, 传空就隐藏; 元素首次用到才建, 不占静态页面结构
+// 后台同步提示条, 懒建元素
 function setWatchHint(text) {
   if (!watchHint) {
     watchHint = document.createElement("div");
@@ -1104,7 +1011,7 @@ function setWatchHint(text) {
   else watchHint.classList.add("hidden");
 }
 
-// 页面恢复后探测该会话后台是否仍在生成: 是则锁住发送、每 1.5s 拉磁盘快照增量重绘, 结束后解锁并回填真实用量
+// 探测后台生成: 锁定并轮询快照, 结束回填用量
 function watchActive(name) {
   if (!name) return;
   if (watchTimer) clearInterval(watchTimer);
@@ -1114,10 +1021,8 @@ function watchActive(name) {
     const fresh = normalizeMsgs(data.messages || []);
     if (msgSig(fresh) === msgSig(messages)) return;
     messages = fresh;
-    currentId = messages.length ? messages[messages.length - 1].id || null : null;
-    chat.textContent = "";
-    messages.forEach(history);
-    chat.scrollTop = chat.scrollHeight;
+    currentId = messages.at(-1)?.id || null;
+    redraw();
     loadGraph();
   };
   const tick = async () => {
@@ -1140,7 +1045,7 @@ function watchActive(name) {
     clearInterval(watchTimer);
     watchTimer = null;
     if (!watchOn) return;
-    // 已结束: 补最后一次同步, 解锁界面, 并用磁盘上的真实 _usage 回填底栏
+    // 已结束: 同步一次, 解锁, 回填 _usage
     watchOn = false;
     try {
       await sync();
@@ -1155,7 +1060,7 @@ function watchActive(name) {
   tick();
 }
 
-// 打开页面先要回磁盘上的对话: 列名字取最新的一个, 没有就新建; 读不到必须报错, 不能装成空对话
+// 恢复最新对话, 读不到必须报错
 async function restore() {
   let names = [];
   try {
@@ -1178,17 +1083,15 @@ async function restore() {
     return;
   }
   messages.forEach(history);
-  if (messages.length) {
-    currentId = messages[messages.length - 1].id || null;
-  }
-  // 刷新后第一件事是把上一轮真实用量接回来, 有它就绝不再走估算
+  if (messages.length) currentId = messages.at(-1).id || null;
+  // 刷新后接回真实用量
   lastUsage = usageFrom(messages);
   usageEl.textContent = lastUsage ? fmtUsage(lastUsage) : "";
   await loadGraph();
   watchActive(convo);
 }
 
-// 系统提示由 AGENTS.md 与启动时遍历的技能清单拼接而成, 发送时作为首条 system 消息
+// system = AGENTS.md + 技能清单
 async function showSystem() {
   let text = "", skills = [];
   try {
@@ -1209,10 +1112,15 @@ async function showSystem() {
 
 let cfgCache = null;
 
-// 持久化当前选中的服务器、模型与思考强度至 config.json; 环境变量服务器的模型是自动识别的, 绝不落盘
+// 按 id 取服务器配置
+function serverById(id) {
+  return (cfgCache?.["llm-servers"] || []).find((x) => x.id === id);
+}
+
+// 持久化选择; 环境变量服务器不落盘
 async function saveChoice(server, model, effort) {
   if (!server) return;
-  const s = (cfgCache?.["llm-servers"] || []).find((x) => x.id === server);
+  const s = serverById(server);
   if (envKeyName(s)) return;
   try {
     await fetch("/config", {
@@ -1225,10 +1133,10 @@ async function saveChoice(server, model, effort) {
 
 let modelMeta = new Map();
 
-// OpenRouter 的思考档位映射到界面的 low/high/xhigh
+// 思考档位映射
 const EFFORT_LEVEL = {max: "xhigh", xhigh: "xhigh", high: "high", medium: "high", low: "low", minimal: "low"};
 
-// 强制思考的模型不允许选 none: 隐藏该档位, 当前是 none 就切到模型默认强度
+// 强制思考模型隐藏 none 档
 function applyEffort() {
   const meta = modelMeta.get(modelEl.value);
   const forced = !!(meta && meta.mandatory);
@@ -1242,7 +1150,7 @@ function applyEffort() {
   }
 }
 
-// 联动拉取指定服务器下的模型列表并恢复已选模型
+// 拉取模型列表并恢复选择
 async function loadModels(serverId) {
   if (!serverId) return;
   modelEl.innerHTML = "<option>loading...</option>";
@@ -1257,7 +1165,7 @@ async function loadModels(serverId) {
       opt.textContent = id;
       modelEl.appendChild(opt);
     }
-    const s = (cfgCache?.["llm-servers"] || []).find((x) => x.id === serverId);
+    const s = serverById(serverId);
     if (s && s.model && ids.includes(s.model)) {
       modelEl.value = s.model;
     } else if (ids.length) {
@@ -1271,7 +1179,7 @@ async function loadModels(serverId) {
   applyEffort();
 }
 
-// 形如 ${ENV_NAME} 的 api-key 返回变量名, 普通字面量返回 null
+// ${ENV} 形式返回变量名, 否则 null
 function envKeyName(s) {
   const m = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(s?.["api-key"] || "");
   return m ? m[1] : null;
@@ -1279,7 +1187,7 @@ function envKeyName(s) {
 
 let envCache = null;
 
-// 探测环境变量是否已配置: 后端只回布尔值, 前端永远拿不到密钥本身
+// 探测环境变量是否配置, 不拿密钥
 async function envSet(name) {
   if (!envCache) {
     try {
@@ -1291,12 +1199,12 @@ async function envSet(name) {
   return !!envCache[name];
 }
 
-// 读取 config.json 配置并填充服务器列表, 随后联动拉取可用模型
+// 填充服务器列表并拉模型
 async function initServers() {
   try {
     cfgCache = await (await fetch("/config.json")).json();
     serverEl.innerHTML = "";
-    // 环境变量没配置的服务器不展示, 已配置的收进 servers
+    // 只展示已配置环境变量的服务器
     const servers = [];
     for (const s of cfgCache["llm-servers"]) {
       const env = envKeyName(s);
@@ -1307,7 +1215,7 @@ async function initServers() {
       opt.textContent = s.id;
       serverEl.appendChild(opt);
     }
-    // 环境变量服务器自动选中: 模型列表自动加载, 且选择永不落盘
+    // 环境变量服务器自动选中, 不落盘
     let want = servers[0]?.id;
     if (servers.some((s) => s.id === cfgCache["current-llm"])) want = cfgCache["current-llm"];
     const auto = servers.find((s) => envKeyName(s));
@@ -1322,13 +1230,13 @@ async function initServers() {
 
 serverEl.onchange = async () => {
   await loadModels(serverEl.value);
-  const s = (cfgCache?.["llm-servers"] || []).find((x) => x.id === serverEl.value);
+  const s = serverById(serverEl.value);
   if (s) s.model = modelEl.value;
   saveChoice(serverEl.value, modelEl.value);
 };
 
 modelEl.onchange = () => {
-  const s = (cfgCache?.["llm-servers"] || []).find((x) => x.id === serverEl.value);
+  const s = serverById(serverEl.value);
   if (s) s.model = modelEl.value;
   applyEffort();
   saveChoice(serverEl.value, modelEl.value);
@@ -1367,23 +1275,15 @@ input.onpaste = (e) => {
   }
 };
 
-input.ondragover = (e) => e.preventDefault();
-input.ondrop = (e) => {
+// 拖拽文件入输入区
+function dropFiles(e) {
   e.preventDefault();
   const files = e.dataTransfer?.files;
-  if (files && files.length) {
-    for (const f of files) stageFile(f);
-  }
-};
+  if (files && files.length) for (const f of files) stageFile(f);
+}
 
-document.body.ondragover = (e) => e.preventDefault();
-document.body.ondrop = (e) => {
-  e.preventDefault();
-  const files = e.dataTransfer?.files;
-  if (files && files.length) {
-    for (const f of files) stageFile(f);
-  }
-};
+input.ondragover = document.body.ondragover = (e) => e.preventDefault();
+input.ondrop = document.body.ondrop = dropFiles;
 
 newBranchBtn.onclick = () => {
   convo = newName();

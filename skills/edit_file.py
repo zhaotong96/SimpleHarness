@@ -1,7 +1,7 @@
 """view and edit files by line numbers with atomic writes and safety locks"""
 import os
 from pathlib import Path
-import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parent.parent
 AGENT = ROOT / ".agent"
@@ -51,7 +51,7 @@ def resolve_path(rel_path):
     p = Path(rel_path.strip())
     if not p.is_absolute():
         p = (AGENT / p).resolve()
-    # Prevent editing .git internals
+    # 禁止编辑 .git
     try:
         if ".git" in p.parts:
             return None
@@ -61,7 +61,7 @@ def resolve_path(rel_path):
 
 def read_file_lines(path):
     raw = path.read_bytes()
-    # Detect CRLF vs LF
+    # 识别换行符
     newline = "\r\n" if b"\r\n" in raw else "\n"
     text = raw.decode("utf-8", errors="replace")
     lines = text.split(newline)
@@ -74,7 +74,7 @@ def write_file_atomic(path, lines, newline):
     out_text = newline.join(lines) + (newline if lines else "")
     out_bytes = out_text.encode("utf-8")
     
-    tmp_path = path.with_suffix(f".{os.getpid()}.{time_id()}.tmp")
+    tmp_path = path.with_suffix(f".{os.getpid()}.{time.time_ns() % 1000000}.tmp")
     try:
         tmp_path.write_bytes(out_bytes)
         os.replace(tmp_path, path)
@@ -85,9 +85,14 @@ def write_file_atomic(path, lines, newline):
             except Exception:
                 pass
 
-def time_id():
-    import time
-    return time.time_ns() % 1000000
+# 校验 expected 与原始切片一致, 返回错误文本或 None
+def check_expected(original_slice, s, e, expected):
+    if not expected:
+        return None
+    if [l.strip() for l in expected.splitlines()] == [l.strip() for l in original_slice]:
+        return None
+    act_preview = "\n".join(f"{s + idx}: {original_slice[idx]}" for idx in range(len(original_slice)))
+    return f"safety lock error: expected content mismatch at lines {s}-{e}.\nActual file lines:\n{act_preview}\nExpected:\n{expected}"
 
 def run(action="view", path="", start_line=1, end_line=-1, after_line=0, content="", expected=""):
     target = resolve_path(path)
@@ -114,7 +119,7 @@ def run(action="view", path="", start_line=1, end_line=-1, after_line=0, content
         s = max(1, int(start_line))
         e = int(end_line)
         if e <= 0 or e < s:
-            e = min(total, s + 49) # default view up to 50 lines
+            e = min(total, s + 49) # 默认看 50 行
         s = min(s, max(1, total))
         e = min(e, total)
         out_lines = [f"{i}: {lines[i - 1]}" for i in range(s, e + 1)]
@@ -139,13 +144,9 @@ def run(action="view", path="", start_line=1, end_line=-1, after_line=0, content
             return f"error: end_line {e} out of range [{s}, {total}]"
 
         original_slice = lines[s - 1 : e]
-        if expected:
-            # Check expected against original slice
-            exp_lines = [l.strip() for l in expected.splitlines()]
-            act_lines = [l.strip() for l in original_slice]
-            if exp_lines != act_lines:
-                act_preview = "\n".join(f"{s + idx}: {original_slice[idx]}" for idx in range(len(original_slice)))
-                return f"safety lock error: expected content mismatch at lines {s}-{e}.\nActual file lines:\n{act_preview}\nExpected:\n{expected}"
+        err = check_expected(original_slice, s, e, expected)
+        if err:
+            return err
 
         new_lines = content.splitlines() if content else []
         lines[s - 1 : e] = new_lines
@@ -161,12 +162,9 @@ def run(action="view", path="", start_line=1, end_line=-1, after_line=0, content
             return f"error: end_line {e} out of range [{s}, {total}]"
 
         original_slice = lines[s - 1 : e]
-        if expected:
-            exp_lines = [l.strip() for l in expected.splitlines()]
-            act_lines = [l.strip() for l in original_slice]
-            if exp_lines != act_lines:
-                act_preview = "\n".join(f"{s + idx}: {original_slice[idx]}" for idx in range(len(original_slice)))
-                return f"safety lock error: expected content mismatch at lines {s}-{e}.\nActual file lines:\n{act_preview}\nExpected:\n{expected}"
+        err = check_expected(original_slice, s, e, expected)
+        if err:
+            return err
 
         del lines[s - 1 : e]
         write_file_atomic(target, lines, newline)

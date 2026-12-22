@@ -1,4 +1,4 @@
-# 无参启动本地 http 服务: 客户端带完整 messages 来, 服务端跑 agent 环, 工具就是 skills/*.py
+# 无参启动 http 服务: 客户端带 messages, 服务端跑 agent 环, 工具即 skills/*.py
 import importlib.util
 import inspect
 import json
@@ -13,36 +13,42 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 
-# 进程内活跃会话登记表: 只标记"此刻有线程在跑这一轮", 不承载任何会话数据, 重启即自然归零
+# 活跃会话登记表: 只标记正在跑的轮次, 重启归零
 ACTIVE_CONVOS = set()
 ACTIVE_LOCK = threading.Lock()
 
 
-# 读 config.json 配置, 无全局缓存以便即改即用
+# 读 config.json, 不缓存以便即改即用
 def read_config():
     return json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 
 
-# api-key 的 ${ENV} 占位解析: 返回变量名, 普通字面量返回 None
+# ${ENV} 占位返回变量名, 字面量返回 None
 def env_name(s):
     k = s.get("api-key") or ""
     return k[2:-1] if k.startswith("${") and k.endswith("}") else None
 
 
-# 请求时解析真实 api-key: 占位从环境变量现取, 字面量原样使用, 密钥永不落盘
+# 解析 api-key: 占位取环境变量, 密钥不落盘
 def api_key(s):
     name = env_name(s)
     return os.environ.get(name, "") if name else s.get("api-key") or ""
 
 
-# 按配置目录键定位文件, 每次从磁盘读新值并确保目录存在
+# 上游鉴权头: 有 key 才带 Bearer
+def auth(s):
+    k = api_key(s)
+    return {"Authorization": f"Bearer {k}"} if k else {}
+
+
+# 按配置目录键定位文件, 确保目录存在
 def store_file(key, name, ext):
     p = ROOT / read_config()[key] / f"{name}.{ext}"
     p.parent.mkdir(parents=True, exist_ok=True)
     return p
 
 
-# 构造标准库 opener: 显式代理、空串直连(阻断环境变量污染)、None跟随系统
+# opener: 显式代理, 空串直连, None 跟随系统
 def make_opener(proxy=None):
     if proxy:
         return urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
@@ -51,24 +57,18 @@ def make_opener(proxy=None):
     return urllib.request.build_opener()
 
 
-# 请求指定上游的 /models 列表, 返回完整原始数据
+# 请求上游 /models 列表
 def fetch_models(s, timeout, proxy=None):
-    base = s["host"].rstrip("/")
-    key = api_key(s)
-    hdrs = {"Authorization": f"Bearer {key}"} if key else {}
-    req = urllib.request.Request(base + "/models", headers=hdrs)
-    opener = make_opener(proxy)
-    with opener.open(req, timeout=timeout) as r:
+    req = urllib.request.Request(s["host"].rstrip("/") + "/models", headers=auth(s))
+    with make_opener(proxy).open(req, timeout=timeout) as r:
         return json.loads(r.read().decode())["data"]
 
 
-# 挑出上游节点与指定模型, 未指定模型时优先用配置的 model 或探测 /models
+# 选上游节点与模型, 未指定则用配置或探测
 def upstream(cfg, server_id=None, model_id=None):
     sid = server_id or cfg["current-llm"]
     s = next(x for x in cfg["llm-servers"] if x["id"] == sid)
     base = s["host"].rstrip("/")
-    key = api_key(s)
-    hdrs = {"Authorization": f"Bearer {key}"} if key else {}
     proxy = s.get("proxy") if "proxy" in s else cfg.get("proxy")
     if model_id or s.get("model"):
         model = model_id or s["model"]
@@ -77,14 +77,13 @@ def upstream(cfg, server_id=None, model_id=None):
         m = fetch_models(s, cfg["models-timeout"], proxy)[0]
         model = m["id"]
         n_ctx = m.get("meta", {}).get("n_ctx") or s.get("n-ctx") or cfg.get("default-n-ctx")
-    return base, model, n_ctx, hdrs, proxy
+    return base, model, n_ctx, auth(s), proxy
 
 
-# 遍历 skills 目录把 desc 翻成 tool schema; desc 与 run 形参不一致就直接报错
+# skills -> tool schema; desc 与 run 形参必须一致
 def load_skills():
     tools, runs = [], {}
-    sdir = ROOT / read_config()["skills-dir"]
-    for f in sorted(sdir.glob("*.py")):
+    for f in sorted((ROOT / read_config()["skills-dir"]).glob("*.py")):
         spec = importlib.util.spec_from_file_location(f.stem, f)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
@@ -99,7 +98,7 @@ def load_skills():
     return tools, runs
 
 
-# 执行一次工具调用并打印耗时/返回长度; 参数不合法或技能抛异常都把错误原文回给模型, 服务不替它猜
+# 执行工具调用, 错误原文回给模型
 def do_call(runs, call):
     fn = call.get("function") or {}
     name = fn.get("name") or ""
@@ -117,29 +116,16 @@ def do_call(runs, call):
     return {"role": "tool", "tool_call_id": call["id"], "content": content}
 
 
-# 读上游一条 SSE 流: 实时产出 think/ans 事件, 结束打印首字/耗时/字数/吞吐, 返回累计的 tool_calls、回答、思考和 usage
+# 读上游 SSE: 产出 think/ans, 返回 calls/回答/思考/usage
 def stream_upstream(base, model, tools, messages, max_tokens, timeout, temp, min_p, top_p, top_k, repeat_penalty, effort, headers, proxy=None):
-    body = {
-        "model": model, 
-        "messages": messages, 
-        "tools": tools, 
-        "temperature": temp, 
-        "min_p": min_p,
-        "top_p": top_p,
-        "top_k": top_k,
-        "repeat_penalty": repeat_penalty,
-        "stream": True,
-        "max_tokens": max_tokens, 
-        "reasoning_effort": effort,
-        "stream_options": {"include_usage": True}
-    }
-    req_headers = {"Content-Type": "application/json", **headers}
+    body = {"model": model, "messages": messages, "tools": tools, "temperature": temp, "min_p": min_p,
+            "top_p": top_p, "top_k": top_k, "repeat_penalty": repeat_penalty, "stream": True,
+            "max_tokens": max_tokens, "reasoning_effort": effort, "stream_options": {"include_usage": True}}
     req = urllib.request.Request(base + "/chat/completions", data=json.dumps(body).encode("utf-8"),
-                                 headers=req_headers)
+                                 headers={"Content-Type": "application/json", **headers})
     calls, answer, thought, usage = {}, [], [], {}
     t0, ttft = time.perf_counter(), None
-    opener = make_opener(proxy)
-    with opener.open(req, timeout=timeout) as r:
+    with make_opener(proxy).open(req, timeout=timeout) as r:
         for raw in r:
             line = raw.decode("utf-8").strip()
             if not line.startswith("data:"):
@@ -176,9 +162,9 @@ def stream_upstream(base, model, tools, messages, max_tokens, timeout, temp, min
     return [calls[k] for k in sorted(calls)], answer, thought, usage
 
 
-# 跑一整轮: 增量持续外抛, 每条新消息即时落盘防刷新丢失, 真实 usage 钉在 assistant 节点上随快照与账本落盘, 有工具就执行并续问; no_tools 时不带工具只出一段文本, retry 时末尾 user 已在账本里不再重复追加
+# 跑一轮: 增量外抛并即时落盘, usage 钉在节点, 有工具续问; retry 不重复追加 user
 def round_events(messages, effort=None, server=None, model=None, path=None, name="", no_tools=False, retry=False):
-    # 即时落盘: 先写 conversation 全量快照, 成功后再把新增消息追加进 sessions 账本
+    # 落盘: 先写快照, 再追加账本
     def flush(new_msgs):
         if not path:
             return None
@@ -189,29 +175,23 @@ def round_events(messages, effort=None, server=None, model=None, path=None, name
         return None
 
     if messages and not retry:
-        ev = flush(messages[-1:])
-        if ev:
+        if ev := flush(messages[-1:]):
             yield ev
     cfg = read_config()
     effort = effort or cfg["reasoning-effort"]
     base, model, n_ctx, hdrs, proxy = upstream(cfg, server, model)
     tools, runs = ([], {}) if no_tools else load_skills()
     max_turns = cfg["max-turns"]
-    max_tokens = cfg["max-tokens"]
-    up_timeout = cfg["upstream-timeout"]
-    temp = cfg["temperature"]
-    min_p = cfg["min-p"]
-    top_p = cfg["top-p"]
-    top_k = cfg["top-k"]
-    repeat_penalty = cfg["repeat-penalty"]
     last = {}
     prev_id = messages[-1].get("id") if messages else None
     for _ in range(max_turns):
-        calls, answer, thought, usage = yield from stream_upstream(base, model, tools, messages, max_tokens, up_timeout, temp, min_p, top_p, top_k, repeat_penalty, effort, hdrs, proxy)
+        calls, answer, thought, usage = yield from stream_upstream(
+            base, model, tools, messages, cfg["max-tokens"], cfg["upstream-timeout"], cfg["temperature"],
+            cfg["min-p"], cfg["top-p"], cfg["top-k"], cfg["repeat-penalty"], effort, hdrs, proxy)
         last = usage or last
         nid = f"m_{time.time_ns()}"
         asst = {"id": nid, "parent": prev_id, "role": "assistant"}
-        # 把本轮上游回报的真实用量钉在该节点上: 工作态快照与账本都会原样落盘, 前端刷新或切分支时直接读回, 不再靠字符数盲猜
+        # 真实用量钉在节点上, 随快照与账本落盘
         if last:
             asst["_usage"] = {**last, "n_ctx": n_ctx}
         prev_id = nid
@@ -229,8 +209,7 @@ def round_events(messages, effort=None, server=None, model=None, path=None, name
         asst["content"] = None
         asst["tool_calls"] = calls
         messages.append(asst)
-        ev = flush([asst])
-        if ev:
+        if ev := flush([asst]):
             yield ev
         for c in calls:
             fn = c["function"]
@@ -241,22 +220,20 @@ def round_events(messages, effort=None, server=None, model=None, path=None, name
             msg["parent"] = prev_id
             prev_id = tid
             messages.append(msg)
-            ev = flush([msg])
-            if ev:
+            if ev := flush([msg]):
                 yield ev
             yield ("result", msg["content"])
     asst = {"id": f"m_{time.time_ns()}", "parent": prev_id, "role": "assistant", "content": f"turns over {max_turns}"}
     if thought:
         asst["reasoning_content"] = thought
     messages.append(asst)
-    ev = flush([asst])
-    if ev:
+    if ev := flush([asst]):
         yield ev
     yield ("usage", {**last, "n_ctx": n_ctx})
     yield ("done", messages)
 
 
-# 对话名换成路径: 只允许文件名安全字符, 挡掉 / .. 这类穿越写法, 不合法就交 None
+# 对话名换路径: 只允许安全字符, 挡穿越
 def convo_path(name):
     name = str(name or "")
     if not re.fullmatch(r"[0-9A-Za-z._-]+", name) or ".." in name:
@@ -264,17 +241,17 @@ def convo_path(name):
     return store_file("conversation-dir", name, "json")
 
 
-# 读一个对话块, 文件不存在返回 None; 内容坏了就抛给调用方, 不静默当空对话
+# 读对话块, 不存在返回 None, 坏了抛出
 def load_blob(path):
     return json.loads(path.read_text(encoding="utf-8")) if path and path.exists() else None
 
 
-# 写一个对话块: 唯一临时名 + 原子改名; 失败返回错误文本而不是抛出, 免得打断整轮
+# 写对话块: 临时名 + 原子改名, 失败返回错误文本
 def save_blob(path, messages):
     tmp = path.with_suffix(f".{os.getpid()}.{time.time_ns()}.tmp")
     try:
         tmp.write_text(json.dumps(messages, ensure_ascii=False), encoding="utf-8")
-        # 目标文件被杀软/索引器瞬时占用时 os.replace 会抛 WinError 5, 短暂重试即可; 一次失败就等于丢一条消息, 不能忍
+        # 目标被占用时 os.replace 抛 WinError 5, 短暂重试
         for i in range(20):
             try:
                 os.replace(tmp, path)
@@ -290,7 +267,7 @@ def save_blob(path, messages):
     return None
 
 
-# 写配置: 原子替换写回 config.json; 保持缩进格式
+# 原子写回 config.json, 保持缩进格式
 def save_config(cfg):
     path = ROOT / "config.json"
     tmp = path.with_suffix(f".{os.getpid()}.{time.time_ns()}.tmp")
@@ -301,7 +278,7 @@ def save_config(cfg):
         tmp.unlink(missing_ok=True)
 
 
-# 追加账本: 把本轮新增消息逐条写进 .agent/sessions/<name>.jsonl 并打标模型
+# 追加账本: 新消息逐条写 jsonl 并打标模型
 def append_session(name, new_msgs, server, model):
     path = store_file("sessions-dir", name, "jsonl")
     now = time.time_ns() // 1_000_000
@@ -311,26 +288,50 @@ def append_session(name, new_msgs, server, model):
 
 
 class Handler(BaseHTTPRequestHandler):
-    # 客户端半截断开不该打断这一轮, 所以每个事件都容错, 只记一次标志后续静默
+    # 客户端断开不打断本轮, 事件容错
     dead = False
 
-    # 屏蔽 GET 200 访问日志, 只保留错误与非 GET 请求, 避免静态资源刷屏
+    # 屏蔽 GET 200 日志, 避免静态资源刷屏
     def log_message(self, fmt, *args):
         if self.command == "GET" and len(args) >= 2 and str(args[1]) == "200":
             return
         super().log_message(fmt, *args)
 
-    # 每次 POST 跑一轮、持久化配置或切换分支快照
+    # 读请求体并解析 JSON
+    def payload(self):
+        return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode("utf-8"))
+
+    # 定长响应, 禁止缓存
+    def send(self, status, body, kind="application/json"):
+        self.send_response(status)
+        self.send_header("Content-Type", kind if kind.startswith("image/") else f"{kind}; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    # JSON 响应
+    def send_json(self, status, obj):
+        self.send(status, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+    # SSE 事件, 每条 flush
+    def emit(self, ev):
+        obj = {"type": ev[0], "text": ev[1] if len(ev) > 1 else None}
+        try:
+            self.wfile.write(f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8"))
+            self.wfile.flush()
+        except OSError:
+            self.dead = True
+
+    # POST: 跑一轮 / 存配置 / 切分支快照
     def do_POST(self):
         if self.path == "/config":
             try:
-                payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode("utf-8"))
+                payload = self.payload()
             except Exception:
                 return self.send(400, b'{"error":"bad json"}')
             cfg = read_config()
-            server = payload.get("server")
-            model = payload.get("model")
-            effort = payload.get("effort")
+            server, model, effort = payload.get("server"), payload.get("model"), payload.get("effort")
             if server:
                 cfg["current-llm"] = server
                 if model:
@@ -349,16 +350,15 @@ class Handler(BaseHTTPRequestHandler):
             if not path:
                 return self.send(400, b'{"error":"bad conversation name"}')
             try:
-                payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode("utf-8"))
+                payload = self.payload()
                 msgs = payload.get("messages", [])
             except Exception:
                 return self.send(400, b'{"error":"need messages"}')
             err = save_blob(path, msgs)
             if err:
-                return self.send(500, json.dumps({"error": err}).encode("utf-8"))
-            # 原位编辑作为新事件追加进账本, 不重写历史行; 前端加载时回放
-            edit_id = payload.get("edit_id")
-            field = payload.get("field")
+                return self.send_json(500, {"error": err})
+            # 原位编辑作为新事件追加, 前端回放
+            edit_id, field = payload.get("edit_id"), payload.get("field")
             if isinstance(edit_id, str) and field in ("content", "reasoning_content") and "value" in payload:
                 append_session(name, [{"edit_id": edit_id, "field": field, "value": payload["value"]}], None, None)
             node = msgs[-1].get("id") if msgs else "-"
@@ -367,7 +367,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/chat":
             return self.send(404, b'{"error":"no path"}')
         try:
-            payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode("utf-8"))
+            payload = self.payload()
             msgs = payload["messages"]
         except Exception:
             return self.send(400, b'{"error":"need messages"}')
@@ -375,14 +375,13 @@ class Handler(BaseHTTPRequestHandler):
         path = convo_path(name) if name else None
         if name and not path:
             return self.send(400, b'{"error":"bad conversation name"}')
-        # 先把配置读齐再占位: 占位后到 try 之间不允许再有可失败的调用, 否则该会话会永久卡在 busy
-        no_tools = bool(payload.get("no_tools"))
-        retry = bool(payload.get("retry"))
+        # 先读齐配置再占位, 否则会话可能永久 busy
+        no_tools, retry = bool(payload.get("no_tools")), bool(payload.get("retry"))
         cfg = read_config()
         server = payload.get("server") or cfg["current-llm"]
         model = payload.get("model") or ""
         effort = payload.get("effort") or cfg["reasoning-effort"]
-        # 同一会话同时只准跑一轮: 前端误触或刷新后重发都从这里被挡住, 避免两轮结果互相覆盖
+        # 同一会话只准跑一轮, 防结果互相覆盖
         if name:
             with ACTIVE_LOCK:
                 if name in ACTIVE_CONVOS:
@@ -398,93 +397,70 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self.emit(("error", str(e)[:200]))
         finally:
-            # 整轮(含全部工具调用)彻底结束后才摘牌, 中途断连也一样摘
+            # 整轮结束后才摘牌, 断连也摘
             if name:
                 with ACTIVE_LOCK:
                     ACTIVE_CONVOS.discard(name)
         self.emit(("end", None))
 
-    # 一条 SSE 事件, 每条都 flush, 否则浏览器要等缓冲区满才见字
-    def emit(self, ev):
-        obj = {"type": ev[0], "text": ev[1] if len(ev) > 1 else None}
-        try:
-            self.wfile.write(f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8"))
-            self.wfile.flush()
-        except OSError:
-            self.dead = True
-
-    # 定长响应统一走这里, 静态页与错误都用它; 一律禁止缓存, 否则浏览器会拿旧 app.js 与旧配置继续跑
-    def send(self, status, body, kind="application/json"):
-        self.send_response(status)
-        ctype = kind if kind.startswith("image/") else f"{kind}; charset=utf-8"
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
-
-    # 读接口: 动态 API 优先分发, 其余走静态白名单
+    # GET: 动态 API 优先, 其余静态白名单
     def do_GET(self):
         cfg = read_config()
         if self.path == "/env":
-            # 只报配置里 ${ENV} 占位引用的变量是否已配置, 绝不回传值
+            # 只报 ${ENV} 是否配置, 不回传值
             names = [env_name(s) for s in cfg["llm-servers"]]
-            return self.send(200, json.dumps({n: bool(os.environ.get(n)) for n in names if n}).encode("utf-8"))
+            return self.send_json(200, {n: bool(os.environ.get(n)) for n in names if n})
         if self.path.startswith("/models"):
-            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            sid = query.get("server", [cfg["current-llm"]])[0]
+            sid = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("server", [cfg["current-llm"]])[0]
             s = next((x for x in cfg["llm-servers"] if x["id"] == sid), None)
             if not s:
-                return self.send(404, b'{"error":"no server"}')
+                return self.send_json(404, {"error": "no server"})
             try:
                 proxy = s.get("proxy") if "proxy" in s else cfg.get("proxy")
-                models = [{"id": m["id"], "reasoning": m.get("reasoning")} for m in fetch_models(s, cfg["models-timeout"], proxy)]
-                return self.send(200, json.dumps(models, ensure_ascii=False).encode("utf-8"))
+                return self.send_json(200, [{"id": m["id"], "reasoning": m.get("reasoning")}
+                                            for m in fetch_models(s, cfg["models-timeout"], proxy)])
             except Exception as e:
-                return self.send(500, json.dumps({"error": str(e)[:120]}).encode("utf-8"))
+                return self.send_json(500, {"error": str(e)[:120]})
         if self.path == "/skills":
             tools, _ = load_skills()
-            return self.send(200, json.dumps([t["function"] for t in tools], ensure_ascii=False).encode("utf-8"))
+            return self.send_json(200, [t["function"] for t in tools])
         if self.path == "/conversation":
             root = ROOT / cfg["conversation-dir"]
-            names = sorted(p.stem for p in root.glob("*.json")) if root.is_dir() else []
-            return self.send(200, json.dumps(names).encode("utf-8"))
+            return self.send_json(200, sorted(p.stem for p in root.glob("*.json")) if root.is_dir() else [])
         if self.path.startswith("/status/"):
-            # 刷新后的新页面靠它判断后台是否还在跑这一轮
-            name = self.path[len("/status/"):]
+            # 刷新后判断后台是否仍在跑
             with ACTIVE_LOCK:
-                busy = name in ACTIVE_CONVOS
-            return self.send(200, json.dumps({"busy": busy}).encode("utf-8"))
+                busy = self.path[len("/status/"):] in ACTIVE_CONVOS
+            return self.send_json(200, {"busy": busy})
         if self.path.startswith("/sessions/"):
             name = self.path[len("/sessions/"):]
             if not convo_path(name):
-                return self.send(400, b'{"error":"bad session name"}')
+                return self.send_json(400, {"error": "bad session name"})
             spath = store_file("sessions-dir", name, "jsonl")
             lines = [json.loads(l) for l in spath.read_text(encoding="utf-8").splitlines()] if spath.exists() else []
-            return self.send(200, json.dumps(lines, ensure_ascii=False).encode("utf-8"))
+            return self.send_json(200, lines)
         if self.path.startswith("/screenshots/"):
-            filename = Path(self.path[len("/screenshots/"):]).name
-            file_path = ROOT / ".agent" / "screenshots" / filename
+            file_path = ROOT / ".agent" / "screenshots" / Path(self.path[len("/screenshots/"):]).name
             if not file_path.is_file():
-                return self.send(404, b'{"error":"not found"}')
+                return self.send_json(404, {"error": "not found"})
             return self.send(200, file_path.read_bytes(), "image/png")
         if self.path.startswith("/conversation/"):
             path = convo_path(self.path[len("/conversation/"):])
             if not path:
-                return self.send(400, b'{"error":"bad conversation name"}')
+                return self.send_json(400, {"error": "bad conversation name"})
             try:
                 msgs = load_blob(path) or []
             except (OSError, ValueError) as e:
-                return self.send(500, json.dumps({"error": f"conversation unreadable {str(e)[:120]}"}).encode("utf-8"))
-            return self.send(200, json.dumps({"messages": msgs}, ensure_ascii=False).encode("utf-8"))
+                return self.send_json(500, {"error": f"conversation unreadable {str(e)[:120]}"})
+            return self.send_json(200, {"messages": msgs})
         name = cfg["pages"].get(self.path)
         if not name:
-            return self.send(404, b'{"error":"no page"}')
+            return self.send_json(404, {"error": "no page"})
         self.send(200, (ROOT / name).read_bytes(), cfg["types"][Path(name).suffix])
 
 
 if __name__ == "__main__":
-    # 绑定配置 IP: 这服务能经 shell 技能执行任意命令, 暴露到局域网等于开放远程执行
+    # 绑定配置 IP: shell 技能可执行任意命令, 勿暴露局域网
     cfg = read_config()
     host, port = cfg["bind-host"], cfg["port"]
     print(f"tools={len(load_skills()[0])} model={upstream(cfg)[1]} url=http://{host}:{port}", flush=True)

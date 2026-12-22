@@ -49,7 +49,7 @@ desc = {
 class POINT(ctypes.Structure):
     _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
-# MOUSEEVENTF flags
+# 鼠标事件标志
 MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
@@ -83,11 +83,11 @@ def run(action="click", x=0, y=0, button="left", delta=0):
     if w <= 0 or h <= 0:
         return "error: invalid display metrics"
 
-    # Clamp coordinates
+    # 坐标夹紧
     x = max(0, min(int(x), w - 1))
     y = max(0, min(int(y), h - 1))
 
-    # Move cursor first if coordinate is provided or action is move/click
+    # 先移动光标
     if action in ("click", "double_click", "right_click", "move", "down", "up"):
         norm_x = int(x * 65535 / w)
         norm_y = int(y * 65535 / h)
@@ -133,7 +133,7 @@ def run(action="click", x=0, y=0, button="left", delta=0):
     else:
         return f"error: unknown action '{action}'"
 
-    # Capture screen after mouse action so UI can preview new state
+    # 操作后截图供预览
     shot_info = ""
     if capture_desktop_png:
         time.sleep(0.05)

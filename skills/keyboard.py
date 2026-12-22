@@ -41,7 +41,7 @@ desc = {
     "required": ["action"]
 }
 
-# Win32 Key Flags
+# 按键标志
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
 
@@ -147,7 +147,7 @@ def run(action="type", text="", key="", hotkey=""):
     else:
         return f"error: unknown action '{action}'"
 
-    # Capture screen after keyboard action so UI can preview new state
+    # 操作后截图供预览
     shot_info = ""
     if capture_desktop_png:
         time.sleep(0.05)
