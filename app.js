@@ -1,11 +1,7 @@
 // 灯箱
-const lightbox = document.createElement("div");
-lightbox.id = "lightbox";
-lightbox.className = "hidden";
-lightbox.innerHTML = `<img id="lightbox-img" alt="enlarged view"><button id="lightbox-close">&times;</button>`;
-document.body.appendChild(lightbox);
-const lightboxImg = lightbox.querySelector("#lightbox-img");
-const lightboxClose = lightbox.querySelector("#lightbox-close");
+const lightbox = document.getElementById("lightbox");
+const lightboxImg = document.getElementById("lightbox-img");
+const lightboxClose = document.getElementById("lightbox-close");
 
 // 打开灯箱
 function openLightbox(src) {
@@ -120,7 +116,6 @@ function renderPreview() {
     img.className = "preview-thumb";
     const del = document.createElement("span");
     del.className = "preview-del";
-    del.textContent = "×";
     del.onclick = () => {
       stagedImages.splice(i, 1);
       renderPreview();
@@ -140,7 +135,6 @@ function renderPreview() {
     info.textContent = `${f.name} (${fmtSize(f.size)})`;
     const del = document.createElement("span");
     del.className = "preview-del";
-    del.textContent = "×";
     del.onclick = () => {
       stagedFiles.splice(i, 1);
       renderPreview();
@@ -403,7 +397,6 @@ function renderGraph() {
 
     const roleTag = document.createElement("span");
     roleTag.className = "graph-role " + (m.role || "user");
-    roleTag.textContent = m.role === "user" ? "U" : m.role === "assistant" ? "A" : "T";
 
     let preview = "";
     if (typeof m.content === "string") {
@@ -995,19 +988,13 @@ function history(m) {
 }
 
 let watchTimer = null;
-let watchHint = null;
 let watchOn = false;
+const watchHint = document.getElementById("watch-hint");
 
-// 后台同步提示条, 懒建元素
+// 后台同步提示条
 function setWatchHint(text) {
-  if (!watchHint) {
-    watchHint = document.createElement("div");
-    watchHint.id = "watch-hint";
-    document.getElementById("bar").appendChild(watchHint);
-  }
   watchHint.textContent = text || "";
-  if (text) watchHint.classList.remove("hidden");
-  else watchHint.classList.add("hidden");
+  watchHint.classList.toggle("hidden", !text);
 }
 
 // 探测后台生成: 锁定并轮询快照, 结束回填用量

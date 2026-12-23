@@ -116,7 +116,7 @@ def do_call(runs, call):
     return {"role": "tool", "tool_call_id": call["id"], "content": content}
 
 
-# 读上游 SSE: 产出 think/ans, 返回 calls/回答/思考/usage
+# 读上游 SSE: 产出 think/ans, 返回 calls/回答/思考/usage/错误
 def stream_upstream(base, model, tools, messages, max_tokens, timeout, temp, min_p, top_p, top_k, repeat_penalty, effort, headers, proxy=None):
     body = {"model": model, "messages": messages, "tools": tools, "temperature": temp, "min_p": min_p,
             "top_p": top_p, "top_k": top_k, "repeat_penalty": repeat_penalty, "stream": True,
@@ -124,42 +124,46 @@ def stream_upstream(base, model, tools, messages, max_tokens, timeout, temp, min
     req = urllib.request.Request(base + "/chat/completions", data=json.dumps(body).encode("utf-8"),
                                  headers={"Content-Type": "application/json", **headers})
     calls, answer, thought, usage = {}, [], [], {}
-    t0, ttft = time.perf_counter(), None
-    with make_opener(proxy).open(req, timeout=timeout) as r:
-        for raw in r:
-            line = raw.decode("utf-8").strip()
-            if not line.startswith("data:"):
-                continue
-            data = line[5:].strip()
-            if data == "[DONE]":
-                break
-            frame = json.loads(data)
-            if frame.get("usage"):
-                t = (frame.get("timings") or {}).get("predicted_per_second")
-                usage = dict(frame["usage"], tps=round(t, 2) if t else None)
-                continue
-            d = frame["choices"][0].get("delta") or {}
-            if ttft is None and (d.get("reasoning_content") or d.get("content") or d.get("tool_calls")):
-                ttft = time.perf_counter() - t0
-            if d.get("reasoning_content"):
-                thought.append(d["reasoning_content"])
-                yield ("think", d["reasoning_content"])
-            if d.get("content"):
-                answer.append(d["content"])
-                yield ("ans", d["content"])
-            for tc in d.get("tool_calls") or []:
-                slot = calls.setdefault(tc.get("index", 0), {
-                    "id": "", "type": "function", "function": {"name": "", "arguments": ""}})
-                fn = tc.get("function") or {}
-                slot["id"] += tc.get("id") or ""
-                slot["function"]["name"] += fn.get("name") or ""
-                slot["function"]["arguments"] += fn.get("arguments") or ""
+    t0, ttft, err = time.perf_counter(), None, None
+    try:
+        with make_opener(proxy).open(req, timeout=timeout) as r:
+            for raw in r:
+                line = raw.decode("utf-8").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                frame = json.loads(data)
+                if frame.get("usage"):
+                    t = (frame.get("timings") or {}).get("predicted_per_second")
+                    usage = dict(frame["usage"], tps=round(t, 2) if t else None)
+                    continue
+                d = frame["choices"][0].get("delta") or {}
+                if ttft is None and (d.get("reasoning_content") or d.get("content") or d.get("tool_calls")):
+                    ttft = time.perf_counter() - t0
+                if d.get("reasoning_content"):
+                    thought.append(d["reasoning_content"])
+                    yield ("think", d["reasoning_content"])
+                if d.get("content"):
+                    answer.append(d["content"])
+                    yield ("ans", d["content"])
+                for tc in d.get("tool_calls") or []:
+                    slot = calls.setdefault(tc.get("index", 0), {
+                        "id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                    fn = tc.get("function") or {}
+                    slot["id"] += tc.get("id") or ""
+                    slot["function"]["name"] += fn.get("name") or ""
+                    slot["function"]["arguments"] += fn.get("arguments") or ""
+    except Exception as e:
+        # 流中断: 保留已收内容, 交给上层落盘
+        err = f"{type(e).__name__} {e}"[:200]
     answer, thought = "".join(answer), "".join(thought)
     u = usage or {}
     print(f"[llm] ttft={round(ttft, 2) if ttft else None}s total={round(time.perf_counter() - t0, 1)}s "
           f"think={len(thought)}c ans={len(answer)}c tps={u.get('tps')} "
           f"tokens={u.get('prompt_tokens')}+{u.get('completion_tokens')}", flush=True)
-    return [calls[k] for k in sorted(calls)], answer, thought, usage
+    return [calls[k] for k in sorted(calls)], answer, thought, usage, err
 
 
 # 跑一轮: 增量外抛并即时落盘, usage 钉在节点, 有工具续问; retry 不重复追加 user
@@ -185,7 +189,7 @@ def round_events(messages, effort=None, server=None, model=None, path=None, name
     last = {}
     prev_id = messages[-1].get("id") if messages else None
     for _ in range(max_turns):
-        calls, answer, thought, usage = yield from stream_upstream(
+        calls, answer, thought, usage, err = yield from stream_upstream(
             base, model, tools, messages, cfg["max-tokens"], cfg["upstream-timeout"], cfg["temperature"],
             cfg["min-p"], cfg["top-p"], cfg["top-k"], cfg["repeat-penalty"], effort, hdrs, proxy)
         last = usage or last
@@ -194,9 +198,22 @@ def round_events(messages, effort=None, server=None, model=None, path=None, name
         # 真实用量钉在节点上, 随快照与账本落盘
         if last:
             asst["_usage"] = {**last, "n_ctx": n_ctx}
-        prev_id = nid
         if thought:
             asst["reasoning_content"] = thought
+        # 上游流中断: 已收到的内容原样落盘, 半截工具调用不执行
+        if err:
+            if answer or thought:
+                asst["content"] = answer
+                messages.append(asst)
+                prev_id = nid
+                if ev := flush([asst]):
+                    yield ev
+            if last:
+                yield ("usage", {**last, "n_ctx": n_ctx})
+            yield ("done", messages)
+            yield ("error", err)
+            return
+        prev_id = nid
         if not calls:
             asst["content"] = answer
             messages.append(asst)
