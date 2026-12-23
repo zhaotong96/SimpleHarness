@@ -378,6 +378,9 @@ class Handler(BaseHTTPRequestHandler):
             edit_id, field = payload.get("edit_id"), payload.get("field")
             if isinstance(edit_id, str) and field in ("content", "reasoning_content") and "value" in payload:
                 append_session(name, [{"edit_id": edit_id, "field": field, "value": payload["value"]}], None, None)
+            # 压缩节点入账本, 分支检出时按 tail 锚点重放
+            if payload.get("append"):
+                append_session(name, payload["append"], None, None)
             node = msgs[-1].get("id") if msgs else "-"
             print(f"[checkout] convo={name} node={node} msgs={len(msgs)}", flush=True)
             return self.send(200, b'{"ok":true}')

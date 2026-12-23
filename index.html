@@ -9,30 +9,34 @@
 <div id="layout">
   <aside id="sidebar">
     <div id="sidebar-header">
+      <button id="sidebar-toggle" title="收起/展开侧栏"></button>
       <span id="sidebar-title">分支图谱</span>
       <button id="new-branch-btn" title="新建对话">+</button>
     </div>
     <div id="graph-container">
       <div id="graph"></div>
     </div>
+    <div id="sidebar-controls">
+      <div class="side-row"><span class="side-label">提供商</span><select id="server"></select></div>
+      <div class="side-row"><span class="side-label">模型</span><select id="model"></select></div>
+      <div class="side-row"><span class="side-label">思考强度</span><select id="effort" title="思考强度">
+        <option value="none">关闭</option>
+        <option value="low">轻量</option>
+        <option value="high">标准</option>
+        <option value="xhigh" selected>极限</option>
+      </select></div>
+      <div class="side-row"><span class="side-label">上下文</span><span id="usage"></span></div>
+    </div>
   </aside>
+  <div id="divider" title="拖动调整宽度"></div>
   <main id="main">
     <div id="sys"></div>
     <div id="chat"></div>
     <div id="bar">
       <div id="preview"></div>
-      <div id="bar-controls">
-        <span id="usage"></span>
-        <select id="server"></select>
-        <select id="model"></select>
-        <select id="effort" title="思考强度">
-          <option value="none">思考: 关闭</option>
-          <option value="low">思考: 轻量</option>
-          <option value="high">思考: 标准</option>
-          <option value="xhigh" selected>思考: 极限</option>
-        </select>
-        <label id="upload-label" title="添加附件 (支持多文本与图片)"><input type="file" id="file" multiple hidden>附件</label>
-        <textarea id="input" rows="2" placeholder="说点什么，支持拖拽/粘贴多个文件或图片，Ctrl+Enter 发送"></textarea>
+      <div id="input-row">
+        <textarea id="input" rows="1" placeholder="说点什么，支持拖拽/粘贴多个文件或图片，Ctrl+Enter 发送"></textarea>
+        <label id="upload-label" title="添加附件 (支持多文本与图片)"><input type="file" id="file" multiple hidden>📎</label>
         <button id="send">发送</button>
       </div>
       <div id="watch-hint" class="hidden"></div>

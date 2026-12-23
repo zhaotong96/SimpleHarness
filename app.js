@@ -218,7 +218,16 @@ async function checkout(targetId) {
     chain.unshift(curr);
     curr = curr.parent ? nodeMap.get(curr.parent) : null;
   }
-  messages = chain.filter((m) => m.role !== "system").map((m) => {
+  // 压缩节点不在主链上, 取最新匹配 tail 锚点的插回
+  for (const c of [...sessionRecords].reverse()) {
+    if (!c.is_compact || !c.tail) continue;
+    const i = chain.findIndex((m) => m.id === c.tail);
+    if (i >= 0) {
+      chain.splice(i, 0, c);
+      break;
+    }
+  }
+  messages = chain.filter((m) => m.role !== "system" || m.is_compact).map((m) => {
     const copy = {...m};
     delete copy.server;
     delete copy.model;
@@ -226,15 +235,8 @@ async function checkout(targetId) {
     return copy;
   });
   currentId = targetId;
-  // 取节点或最近祖先的 _usage
-  lastUsage = null;
-  for (let n = nodeMap.get(targetId); n; n = n.parent ? nodeMap.get(n.parent) : null) {
-    if (n._usage) {
-      lastUsage = n._usage;
-      break;
-    }
-  }
-  usageEl.textContent = lastUsage ? fmtUsage(lastUsage) : "";
+  // 用量取节点或最近祖先的 _usage
+  showUsage();
   redraw();
   try {
     await saveCheckout({messages});
@@ -327,15 +329,13 @@ function renderGraph() {
   }
 
   const maxLane = Math.max(0, ...laneOfBranch.values());
-  const svgWidth = PAD_L + (maxLane + 1) * LANE_W + 8;
-  const totalHeight = nodes.length * ROW_H;
 
   // 4. 绘 SVG 泳道
   const svgNS = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(svgNS, "svg");
   svg.setAttribute("class", "graph-svg-canvas");
-  graphEl.style.setProperty("--svg-w", `${svgWidth}px`);
-  graphEl.style.setProperty("--graph-h", `${totalHeight}px`);
+  graphEl.style.setProperty("--lanes", maxLane);
+  graphEl.style.setProperty("--rows", nodes.length);
 
   for (let i = 0; i < nodes.length; i++) {
     const m = nodes[i];
@@ -441,7 +441,15 @@ function fold(cls, title, body, parent) {
   const box = document.createElement("details");
   box.className = cls;
   const sum = document.createElement("summary");
-  sum.textContent = title;
+  const icon = document.createElement("span");
+  icon.className = "fold-icon";
+  const label = document.createElement("span");
+  label.className = "fold-label";
+  label.textContent = title;
+  const pv = document.createElement("span");
+  pv.className = "fold-preview";
+  pv.textContent = (body || "").replace(/\s+/g, " ").trim();
+  sum.append(icon, label, pv);
   const pre = document.createElement("pre");
   pre.textContent = body || "";
   box.append(sum, pre);
@@ -482,6 +490,23 @@ function showCall(name, args) {
 function fmtUsage(u) {
   if (u.prompt_tokens === undefined) return "";
   return `${u.prompt_tokens}+${u.completion_tokens} / ${u.n_ctx}` + (u.tps ? ` · ${u.tps} tok/s` : "");
+}
+
+// 刷新用量显示: 真实 _usage 优先, 没有则按当前消息估算
+function showUsage() {
+  const real = usageFrom(messages);
+  if (real && real.prompt_tokens !== undefined) {
+    lastUsage = real;
+    usageEl.textContent = fmtUsage(real);
+    return;
+  }
+  lastUsage = null;
+  if (!messages.length) {
+    usageEl.textContent = "";
+    return;
+  }
+  const nCtx = Number(serverById(serverEl.value)?.["n-ctx"] || cfgCache?.["default-n-ctx"]) || 0;
+  usageEl.textContent = `~${estimateTokens(messages)}` + (nCtx ? ` / ${nCtx}` : "");
 }
 
 // 折叠旧工具结果, 只改工作态
@@ -640,6 +665,7 @@ async function preCompress() {
   // 一级: 折叠旧工具结果
   const {n, saved} = foldOldToolResults();
   let note = n ? `已折叠 ${n} 条早期工具结果` : "";
+  let compactNode = null;
 
   // 二级: 摘要压缩, 失败退化为截断
   if (used - saved / 2.5 >= nCtx * ratio) {
@@ -660,7 +686,8 @@ async function preCompress() {
         `【首轮用户原始指令】\n${goal}\n\n` +
         `【历史阶段工作摘要】\n${summary || "(摘要生成失败, 早期历史已丢弃)"}\n\n` +
         `【最近三轮用户指令】\n${prompts}`;
-      messages = [{id: "m_compact_" + Date.now(), parent: null, role: "system", is_compact: true, first_user: goal, content: banner}, ...tail];
+      compactNode = {id: "m_compact_" + Date.now(), parent: messages[cut - 1]?.id || null, tail: tail[0]?.id || null, role: "system", is_compact: true, first_user: goal, content: banner};
+      messages = [compactNode, ...tail];
       note = summary ? `已压缩前 ${cut} 条历史并锚定首轮与近三轮指令` : `已裁剪前 ${cut} 条历史并保留目标锚点`;
       // 刷新用量, 避免重复压缩
       lastUsage = {prompt_tokens: estimateTokens(messages), completion_tokens: 0, n_ctx: nCtx};
@@ -674,10 +701,10 @@ async function preCompress() {
   redraw();
   add("bot", `🗜️ 前置压缩完成（原用量 ${used} / ${nCtx}），${note}`);
 
-  // 只落工作态快照, 账本不动
+  // 落工作态快照; 压缩节点同时入账本供分支检出重放
   if (!convo) return;
   try {
-    await saveCheckout({messages});
+    await saveCheckout(compactNode ? {messages, append: [compactNode]} : {messages});
   } catch (e) {
   }
 }
@@ -975,7 +1002,7 @@ function bindEditable(el, msg, field = "content") {
 
 // 按消息类型绘制历史气泡, 可编辑
 function history(m) {
-  if (m.is_compact) return fold("system", "🗜️ 上下文压缩交接摘要（点击展开）", m.content);
+  if (m.is_compact) return fold("system compact", "上下文压缩交接摘要（点击展开）", m.content);
   if (m.reasoning_content) bindEditable(fold("think", "thinking", m.reasoning_content), m, "reasoning_content");
   if (m.role === "user") bindEditable(add("me", m.content), m, "content");
   else if (m.role === "tool") fold("result", "result", m.content);
@@ -1039,8 +1066,7 @@ function watchActive(name) {
     setWatchHint("");
     busy = false;
     sendBtn.disabled = false;
-    lastUsage = usageFrom(messages);
-    usageEl.textContent = lastUsage ? fmtUsage(lastUsage) : "";
+    showUsage();
   };
   watchTimer = setInterval(tick, 1500);
   tick();
@@ -1070,9 +1096,8 @@ async function restore() {
   }
   messages.forEach(history);
   if (messages.length) currentId = messages.at(-1).id || null;
-  // 刷新后接回真实用量
-  lastUsage = usageFrom(messages);
-  usageEl.textContent = lastUsage ? fmtUsage(lastUsage) : "";
+  // 刷新后接回真实用量, 没有则估算
+  showUsage();
   await loadGraph();
   watchActive(convo);
 }
@@ -1094,6 +1119,7 @@ async function showSystem() {
   const sec = list ? `\n\n## Available Skills\n${list}` : "";
   systemPrompt = ((text.trim() || "(AGENTS.md is empty)") + sec).trim();
   fold("system", "system prompt · AGENTS.md + skills", systemPrompt, sysBox);
+  showUsage();
 }
 
 let cfgCache = null;
@@ -1207,6 +1233,7 @@ async function initServers() {
     const auto = servers.find((s) => envKeyName(s));
     if (auto) want = auto.id;
     if (want) serverEl.value = want;
+    showUsage();
     await loadModels(serverEl.value);
     if (cfgCache["reasoning-effort"]) effortEl.value = cfgCache["reasoning-effort"];
   } catch (e) {
@@ -1285,6 +1312,27 @@ newBranchBtn.onclick = () => {
   graphEl.textContent = "";
   renderGraph();
 };
+
+// 侧栏宽度拖动
+const layout = document.getElementById("layout");
+const divider = document.getElementById("divider");
+divider.onpointerdown = (e) => {
+  divider.setPointerCapture(e.pointerId);
+  divider.classList.add("dragging");
+  document.body.classList.add("dragging");
+  const move = (ev) => layout.style.setProperty("--sidebar-w", `${Math.min(window.innerWidth * 0.6, Math.max(160, ev.clientX))}px`);
+  const stop = () => {
+    divider.classList.remove("dragging");
+    document.body.classList.remove("dragging");
+    divider.onpointermove = divider.onpointerup = divider.onpointercancel = null;
+  };
+  divider.onpointermove = move;
+  divider.onpointerup = divider.onpointercancel = stop;
+};
+
+// 侧栏收起/展开
+const sidebarToggle = document.getElementById("sidebar-toggle");
+sidebarToggle.onclick = () => layout.classList.toggle("sidebar-collapsed");
 
 sendBtn.onclick = run;
 input.onkeydown = (e) => {
