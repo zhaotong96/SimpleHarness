@@ -64,19 +64,24 @@ def fetch_models(s, timeout, proxy=None):
         return json.loads(r.read().decode())["data"]
 
 
-# 选上游节点与模型, 未指定则用配置或探测
-def upstream(cfg, server_id=None, model_id=None):
+# 模型上下文窗口: llama meta.n_ctx 或 OpenRouter context_length
+def model_n_ctx(m):
+    return (m.get("meta") or {}).get("n_ctx") or m.get("context_length") or (m.get("top_provider") or {}).get("context_length")
+
+
+# 选上游节点与模型, 未指定则用配置或探测; n_ctx 可由前端传入
+def upstream(cfg, server_id=None, model_id=None, n_ctx=None):
     sid = server_id or cfg["current-llm"]
     s = next(x for x in cfg["llm-servers"] if x["id"] == sid)
     base = s["host"].rstrip("/")
     proxy = s.get("proxy") if "proxy" in s else cfg.get("proxy")
     if model_id or s.get("model"):
         model = model_id or s["model"]
-        n_ctx = s.get("n-ctx") or cfg.get("default-n-ctx")
     else:
         m = fetch_models(s, cfg["models-timeout"], proxy)[0]
         model = m["id"]
-        n_ctx = m.get("meta", {}).get("n_ctx") or s.get("n-ctx") or cfg.get("default-n-ctx")
+        n_ctx = n_ctx or model_n_ctx(m)
+    n_ctx = n_ctx or s.get("n-ctx") or cfg.get("default-n-ctx")
     return base, model, n_ctx, auth(s), proxy
 
 
@@ -167,7 +172,7 @@ def stream_upstream(base, model, tools, messages, max_tokens, timeout, temp, min
 
 
 # 跑一轮: 增量外抛并即时落盘, usage 钉在节点, 有工具续问; retry 不重复追加 user
-def round_events(messages, effort=None, server=None, model=None, path=None, name="", no_tools=False, retry=False):
+def round_events(messages, effort=None, server=None, model=None, path=None, name="", no_tools=False, retry=False, n_ctx=None):
     # 落盘: 先写快照, 再追加账本
     def flush(new_msgs):
         if not path:
@@ -183,7 +188,7 @@ def round_events(messages, effort=None, server=None, model=None, path=None, name
             yield ev
     cfg = read_config()
     effort = effort or cfg["reasoning-effort"]
-    base, model, n_ctx, hdrs, proxy = upstream(cfg, server, model)
+    base, model, n_ctx, hdrs, proxy = upstream(cfg, server, model, n_ctx)
     tools, runs = ([], {}) if no_tools else load_skills()
     max_turns = cfg["max-turns"]
     last = {}
@@ -412,7 +417,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.end_headers()
         try:
-            for ev in round_events(msgs, effort, server, model, path, name, no_tools, retry):
+            for ev in round_events(msgs, effort, server, model, path, name, no_tools, retry, payload.get("n_ctx")):
                 self.emit(ev)
         except Exception as e:
             self.emit(("error", str(e)[:200]))
@@ -437,7 +442,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(404, {"error": "no server"})
             try:
                 proxy = s.get("proxy") if "proxy" in s else cfg.get("proxy")
-                return self.send_json(200, [{"id": m["id"], "reasoning": m.get("reasoning")}
+                return self.send_json(200, [{"id": m["id"], "reasoning": m.get("reasoning"), "n_ctx": model_n_ctx(m)}
                                             for m in fetch_models(s, cfg["models-timeout"], proxy)])
             except Exception as e:
                 return self.send_json(500, {"error": str(e)[:120]})

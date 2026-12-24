@@ -497,15 +497,18 @@ function showUsage() {
   const real = usageFrom(messages);
   if (real && real.prompt_tokens !== undefined) {
     lastUsage = real;
-    usageEl.textContent = fmtUsage(real);
+    const nCtx = currentNctx();
+    usageEl.textContent = fmtUsage(nCtx ? {...real, n_ctx: nCtx} : real);
+    usageEl.title = nCtx ? `本轮记录: ${fmtUsage(real)}` : "";
     return;
   }
   lastUsage = null;
+  usageEl.title = "";
   if (!messages.length) {
     usageEl.textContent = "";
     return;
   }
-  const nCtx = Number(serverById(serverEl.value)?.["n-ctx"] || cfgCache?.["default-n-ctx"]) || 0;
+  const nCtx = currentNctx() || Number(serverById(serverEl.value)?.["n-ctx"] || cfgCache?.["default-n-ctx"]) || 0;
   usageEl.textContent = `~${estimateTokens(messages)}` + (nCtx ? ` / ${nCtx}` : "");
 }
 
@@ -654,7 +657,7 @@ async function preCompress() {
     return;
   }
   const curSrv = (cfg["llm-servers"] || []).find((x) => x.id === serverEl.value);
-  const nCtx = Number(curSrv?.["n-ctx"] || cfg["default-n-ctx"]) || 0;
+  const nCtx = currentNctx() || Number(curSrv?.["n-ctx"] || cfg["default-n-ctx"]) || 0;
   const ratio = Number(cfg["compact-ratio"]) || 0.8;
   // 有真实用量就用, 否则估算
   const used = lastUsage && lastUsage.prompt_tokens !== undefined
@@ -691,7 +694,8 @@ async function preCompress() {
       note = summary ? `已压缩前 ${cut} 条历史并锚定首轮与近三轮指令` : `已裁剪前 ${cut} 条历史并保留目标锚点`;
       // 刷新用量, 避免重复压缩
       lastUsage = {prompt_tokens: estimateTokens(messages), completion_tokens: 0, n_ctx: nCtx};
-      usageEl.textContent = fmtUsage(lastUsage);
+      usageEl.textContent = "~" + fmtUsage(lastUsage);
+      usageEl.title = "";
     }
   }
 
@@ -908,6 +912,7 @@ async function run() {
         conversation: convo,
         server: serverEl.value,
         model: modelEl.value,
+        n_ctx: currentNctx(),
         retry
       }),
     });
@@ -1145,12 +1150,17 @@ async function saveChoice(server, model, effort) {
 
 let modelMeta = new Map();
 
+// 当前模型的上下文窗口
+function currentNctx() {
+  return Number(modelMeta.get(modelEl.value)?.n_ctx) || 0;
+}
+
 // 思考档位映射
 const EFFORT_LEVEL = {max: "xhigh", xhigh: "xhigh", high: "high", medium: "high", low: "low", minimal: "low"};
 
 // 强制思考模型隐藏 none 档
 function applyEffort() {
-  const meta = modelMeta.get(modelEl.value);
+  const meta = modelMeta.get(modelEl.value)?.reasoning;
   const forced = !!(meta && meta.mandatory);
   const none = effortEl.querySelector('option[value="none"]');
   if (none) {
@@ -1169,7 +1179,7 @@ async function loadModels(serverId) {
   try {
     const list = await (await fetch("/models?server=" + encodeURIComponent(serverId))).json();
     const ids = list.map((m) => m.id).sort((a, b) => a.localeCompare(b));
-    modelMeta = new Map(list.map((m) => [m.id, m.reasoning || null]));
+    modelMeta = new Map(list.map((m) => [m.id, m]));
     modelEl.innerHTML = "";
     for (const id of ids) {
       const opt = document.createElement("option");
@@ -1189,6 +1199,7 @@ async function loadModels(serverId) {
     modelEl.innerHTML = "<option value=''>load error</option>";
   }
   applyEffort();
+  showUsage();
 }
 
 // ${ENV} 形式返回变量名, 否则 null
@@ -1252,6 +1263,7 @@ modelEl.onchange = () => {
   const s = serverById(serverEl.value);
   if (s) s.model = modelEl.value;
   applyEffort();
+  showUsage();
   saveChoice(serverEl.value, modelEl.value);
 };
 
