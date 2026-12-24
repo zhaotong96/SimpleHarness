@@ -545,7 +545,7 @@ async function readSSE(resp, onEvent) {
   }
 }
 
-// 压历史为交接摘要: no_tools 单轮, 超限留首尾, 失败返回空串
+// 压历史为交接摘要: no_tools 单轮, 显式 ephemeral 不落盘, 超限留首尾, 失败返回空串
 async function summarizeHistory(msgs, limit) {
   let transcript = msgs.map((m) => {
     if (m.tool_calls) {
@@ -573,7 +573,7 @@ async function summarizeHistory(msgs, limit) {
           {role: "user", content: prompt}
         ],
         effort: "none",
-        conversation: "",
+        ephemeral: true,
         server: serverEl.value,
         model: modelEl.value,
         no_tools: true
@@ -824,7 +824,10 @@ function renderMarkdown(container, text) {
 
 // SSE 事件落块; done 时补回交接单
 function paint(ev, st) {
-  if (ev.type === "think") {
+  if (ev.type === "conversation") {
+    // 服务端自动建会话时认领名字, 供后续轮次与图谱复用
+    convo = ev.text;
+  } else if (ev.type === "think") {
     if (!st.think) st.think = fold("think", "thinking", "");
     st.think.textContent += ev.text;
   } else if (ev.type === "ans") {

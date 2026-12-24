@@ -263,6 +263,18 @@ def convo_path(name):
     return store_file("conversation-dir", name, "json")
 
 
+# 服务端生成时间戳会话名 (与前端 newName 同构), 占用或已存在则顺延毫秒
+def new_convo_name():
+    t = time.time()
+    while True:
+        name = time.strftime("%Y%m%d-%H%M%S", time.localtime(t)) + f"-{int(t * 1000) % 1000:03d}"
+        with ACTIVE_LOCK:
+            if name not in ACTIVE_CONVOS and not convo_path(name).exists():
+                ACTIVE_CONVOS.add(name)
+                return name
+        t += 0.001
+
+
 # 读对话块, 不存在返回 None, 坏了抛出
 def load_blob(path):
     return json.loads(path.read_text(encoding="utf-8")) if path and path.exists() else None
@@ -406,16 +418,24 @@ class Handler(BaseHTTPRequestHandler):
         server = payload.get("server") or cfg["current-llm"]
         model = payload.get("model") or ""
         effort = payload.get("effort") or cfg["reasoning-effort"]
-        # 同一会话只准跑一轮, 防结果互相覆盖
+        auto_name = False
         if name:
+            # 同一会话只准跑一轮, 防结果互相覆盖
             with ACTIVE_LOCK:
                 if name in ACTIVE_CONVOS:
                     return self.send(409, b'{"error":"conversation busy"}')
                 ACTIVE_CONVOS.add(name)
+        elif not payload.get("ephemeral"):
+            # 无会话名自动建会话并落盘; 仅显式 ephemeral 的内部一次性调用不落盘
+            name = new_convo_name()
+            path = convo_path(name)
+            auto_name = True
         print(f"[chat] convo={name or '-'} server={server} model={model or '(auto)'} effort={effort} temp={cfg['temperature']} msgs={len(msgs)}", flush=True)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.end_headers()
+        if auto_name:
+            self.emit(("conversation", name))
         try:
             for ev in round_events(msgs, effort, server, model, path, name, no_tools, retry, payload.get("n_ctx")):
                 self.emit(ev)
