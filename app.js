@@ -591,7 +591,7 @@ async function summarizeHistory(msgs, limit) {
   }
 }
 
-// 粗估 token: 与 cleanMsgs 同构, 图片 2600 字符, 2.5 字符/token
+// 粗估 token: 与发送载荷同构, 图片 2600 字符, 2.5 字符/token
 function estimateTokens(msgs) {
   let n = systemPrompt ? systemPrompt.length : 0;
   for (const m of msgs) {
@@ -611,6 +611,14 @@ function usageFrom(msgs) {
     if (msgs[i]._usage) return msgs[i]._usage;
   }
   return null;
+}
+
+// 最近带真实用量的节点下标, 无则 -1
+function usageIndex(msgs) {
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (msgs[i]._usage) return i;
+  }
+  return -1;
 }
 
 // 快照归一: 丢主 system, 认回交接单
@@ -661,10 +669,21 @@ async function preCompress() {
   const curSrv = (cfg["llm-servers"] || []).find((x) => x.id === serverEl.value);
   const nCtx = currentNctx() || Number(curSrv?.["n-ctx"] || cfg["default-n-ctx"]) || 0;
   const ratio = Number(cfg["compact-ratio"]) || 0.8;
-  // 有真实用量就用, 否则估算
-  const used = lastUsage && lastUsage.prompt_tokens !== undefined
-    ? (lastUsage.prompt_tokens || 0) + (lastUsage.completion_tokens || 0)
-    : estimateTokens(messages);
+  // 有真实用量就用真实用量并补上其后新增消息(本轮输入/附件等)的估算, 否则整体估算
+  let used;
+  if (lastUsage && lastUsage.prompt_tokens !== undefined && !lastUsage.synthetic) {
+    const base = (lastUsage.prompt_tokens || 0) + (lastUsage.completion_tokens || 0);
+    const ui = usageIndex(messages);
+    if (ui >= 0) {
+      used = base + estimateTokens(messages) - estimateTokens(messages.slice(0, ui + 1));
+    } else {
+      // 找不到 _usage 节点时按末条新增消息补差, 并取整体估算的较大值
+      const lastDelta = estimateTokens(messages) - estimateTokens(messages.slice(0, -1));
+      used = Math.max(base + lastDelta, estimateTokens(messages));
+    }
+  } else {
+    used = estimateTokens(messages);
+  }
   if (!nCtx || used < nCtx * ratio) return;
 
   // 一级: 折叠旧工具结果
@@ -695,7 +714,7 @@ async function preCompress() {
       messages = [compactNode, ...tail];
       note = summary ? `已压缩前 ${cut} 条历史并锚定首轮与近三轮指令` : `已裁剪前 ${cut} 条历史并保留目标锚点`;
       // 刷新用量, 避免重复压缩
-      lastUsage = {prompt_tokens: estimateTokens(messages), completion_tokens: 0, n_ctx: nCtx};
+      lastUsage = {prompt_tokens: estimateTokens(messages), completion_tokens: 0, n_ctx: nCtx, synthetic: true};
       usageEl.textContent = "~" + fmtUsage(lastUsage);
       usageEl.title = "";
     }
@@ -870,7 +889,7 @@ function systemMessage() {
   return {role: "system", content: [{type: "text", text: systemPrompt, cache_control: {type: "ephemeral"}}]};
 }
 
-// 发一轮; 空输入且末尾是 user 时原样重发
+// 发一轮; 空输入且末尾是 user 时原样重发, 压缩判定在新提问入列之后
 async function run() {
   const text = input.value.trim();
   const hasAttachment = stagedImages.length > 0 || stagedFiles.length > 0;
@@ -878,7 +897,6 @@ async function run() {
   if ((!text && !hasAttachment && !retry) || busy) return;
   busy = true;
   sendBtn.disabled = true;
-  await preCompress();
 
   if (!retry) {
     const attachedText = stagedFiles.map((f) => `[附加文件: ${f.name}]\n\`\`\`${f.lang}\n${f.text}\n\`\`\``).join("\n\n");
@@ -899,16 +917,12 @@ async function run() {
     add("me", userContent);
     input.value = "";
   }
+  await preCompress();
   // 主 system -> 交接单 -> 对话 -> 新提问
   const st = {bubble: null, think: null, raw: ""};
   try {
-    // 保留 DAG 的 id/parent 供服务端入账与分叉, 剥离 _usage/is_compact/跨轮思考等元数据
-    const cleanMsgs = messages.map(({id, parent, role, content, tool_calls, tool_call_id}) => {
-      const m = {id, parent, role, content};
-      if (tool_calls) m.tool_calls = tool_calls;
-      if (tool_call_id) m.tool_call_id = tool_call_id;
-      return m;
-    });
+    // 保留节点完整元数据供服务端快照/账本落盘, 跨轮思考由服务端上游载荷剥离
+    const cleanMsgs = messages.map(({server, model, ts, ...m}) => m);
     const resp = await fetch("/chat", {
       method: "POST",
       headers: {"Content-Type": "application/json"},

@@ -36,7 +36,7 @@
     "llm-servers": [
         {
             "id": "llm1",
-            "host": "http://192.168.123.4:8081/v1",
+            "host": "http://192.168.123.4:8080/v1",
             "api-key": "",
             "proxy": "",
             "model": "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf"
