@@ -591,12 +591,14 @@ async function summarizeHistory(msgs, limit) {
   }
 }
 
-// 粗估 token: 图片 2600 字符, 2.5 字符/token
+// 粗估 token: 与 cleanMsgs 同构, 图片 2600 字符, 2.5 字符/token
 function estimateTokens(msgs) {
   let n = systemPrompt ? systemPrompt.length : 0;
   for (const m of msgs) {
     if (typeof m.content === "string") n += m.content.length;
     else if (Array.isArray(m.content)) for (const p of m.content) n += p.type === "text" ? p.text.length : 2600;
+    if (m.id) n += String(m.id).length;
+    if (m.parent) n += String(m.parent).length;
     if (m.tool_calls) n += JSON.stringify(m.tool_calls).length;
     if (m.tool_call_id) n += String(m.tool_call_id).length;
   }
@@ -868,11 +870,11 @@ function systemMessage() {
   return {role: "system", content: [{type: "text", text: systemPrompt, cache_control: {type: "ephemeral"}}]};
 }
 
-// 发一轮; 空输入则原样重发
+// 发一轮; 空输入且末尾是 user 时原样重发
 async function run() {
   const text = input.value.trim();
   const hasAttachment = stagedImages.length > 0 || stagedFiles.length > 0;
-  const retry = !text && !hasAttachment && messages.length > 0;
+  const retry = !text && !hasAttachment && messages.at(-1)?.role === "user";
   if ((!text && !hasAttachment && !retry) || busy) return;
   busy = true;
   sendBtn.disabled = true;
@@ -900,8 +902,9 @@ async function run() {
   // 主 system -> 交接单 -> 对话 -> 新提问
   const st = {bubble: null, think: null, raw: ""};
   try {
-    const cleanMsgs = messages.map(({role, content, tool_calls, tool_call_id}) => {
-      const m = {role, content};
+    // 保留 DAG 的 id/parent 供服务端入账与分叉, 剥离 _usage/is_compact/跨轮思考等元数据
+    const cleanMsgs = messages.map(({id, parent, role, content, tool_calls, tool_call_id}) => {
+      const m = {id, parent, role, content};
       if (tool_calls) m.tool_calls = tool_calls;
       if (tool_call_id) m.tool_call_id = tool_call_id;
       return m;

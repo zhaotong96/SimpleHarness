@@ -121,9 +121,10 @@ def do_call(runs, call):
     return {"role": "tool", "tool_call_id": call["id"], "content": content}
 
 
-# 读上游 SSE: 产出 think/ans, 返回 calls/回答/思考/usage/错误
+# 读上游 SSE: 只透传 OpenAI 消息字段与同轮思考, 剥掉账本元数据; 产出 think/ans, 返回 calls/回答/思考/usage/错误
 def stream_upstream(base, model, tools, messages, max_tokens, timeout, temp, min_p, top_p, top_k, repeat_penalty, effort, headers, proxy=None):
-    body = {"model": model, "messages": messages, "tools": tools, "temperature": temp, "min_p": min_p,
+    up_msgs = [{k: m[k] for k in ("role", "content", "tool_calls", "tool_call_id", "reasoning_content") if k in m} for m in messages]
+    body = {"model": model, "messages": up_msgs, "tools": tools, "temperature": temp, "min_p": min_p,
             "top_p": top_p, "top_k": top_k, "repeat_penalty": repeat_penalty, "stream": True,
             "max_tokens": max_tokens, "reasoning_effort": effort, "stream_options": {"include_usage": True}}
     req = urllib.request.Request(base + "/chat/completions", data=json.dumps(body).encode("utf-8"),
@@ -171,7 +172,7 @@ def stream_upstream(base, model, tools, messages, max_tokens, timeout, temp, min
     return [calls[k] for k in sorted(calls)], answer, thought, usage, err
 
 
-# 跑一轮: 增量外抛并即时落盘, usage 钉在节点, 有工具续问; retry 不重复追加 user
+# 跑一轮: 补齐新提问 id/parent 后即时落盘, 增量外抛, usage 钉在节点, 有工具续问; retry 不重复追加 user
 def round_events(messages, effort=None, server=None, model=None, path=None, name="", no_tools=False, retry=False, n_ctx=None):
     # 落盘: 先写快照, 再追加账本
     def flush(new_msgs):
@@ -182,6 +183,14 @@ def round_events(messages, effort=None, server=None, model=None, path=None, name
             return ("error", f"save fail {name} {err}"[:200])
         append_session(name, new_msgs, server, model)
         return None
+
+    # 新提问缺 id/parent 时补齐 (裸 API 同构), 先于落盘使快照与账本一致
+    if not retry and messages and messages[-1].get("role") == "user":
+        u = messages[-1]
+        if not u.get("id"):
+            u["id"] = f"m_{time.time_ns()}"
+        if not u.get("parent"):
+            u["parent"] = next((m["id"] for m in reversed(messages[:-1]) if m.get("id")), None)
 
     if messages and not retry:
         if ev := flush(messages[-1:]):
