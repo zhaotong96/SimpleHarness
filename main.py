@@ -121,9 +121,14 @@ def do_call(runs, call):
     return {"role": "tool", "tool_call_id": call["id"], "content": content}
 
 
-# 读上游 SSE: 只透传 OpenAI 消息字段与同轮思考, 剥掉账本元数据; 产出 think/ans, 返回 calls/回答/思考/usage/错误
-def stream_upstream(base, model, tools, messages, max_tokens, timeout, temp, min_p, top_p, top_k, repeat_penalty, effort, headers, proxy=None):
-    up_msgs = [{k: m[k] for k in ("role", "content", "tool_calls", "tool_call_id", "reasoning_content") if k in m} for m in messages]
+# 读上游 SSE: 只透传 OpenAI 消息字段, 跨轮思考(keep_reason_from 之前)剥离, 同轮续问保留; 产出 think/ans, 返回 calls/回答/思考/usage/错误
+def stream_upstream(base, model, tools, messages, max_tokens, timeout, temp, min_p, top_p, top_k, repeat_penalty, effort, headers, proxy=None, keep_reason_from=0):
+    up_msgs = []
+    for i, m in enumerate(messages):
+        d = {k: m[k] for k in ("role", "content", "tool_calls", "tool_call_id") if k in m}
+        if i >= keep_reason_from and "reasoning_content" in m:
+            d["reasoning_content"] = m["reasoning_content"]
+        up_msgs.append(d)
     body = {"model": model, "messages": up_msgs, "tools": tools, "temperature": temp, "min_p": min_p,
             "top_p": top_p, "top_k": top_k, "repeat_penalty": repeat_penalty, "stream": True,
             "max_tokens": max_tokens, "reasoning_effort": effort, "stream_options": {"include_usage": True}}
@@ -202,10 +207,12 @@ def round_events(messages, effort=None, server=None, model=None, path=None, name
     max_turns = cfg["max-turns"]
     last = {}
     prev_id = messages[-1].get("id") if messages else None
+    # 客户端已有消息与同轮新消息的分界, 上游仅同轮保留思考
+    client_len = len(messages)
     for _ in range(max_turns):
         calls, answer, thought, usage, err = yield from stream_upstream(
             base, model, tools, messages, cfg["max-tokens"], cfg["upstream-timeout"], cfg["temperature"],
-            cfg["min-p"], cfg["top-p"], cfg["top-k"], cfg["repeat-penalty"], effort, hdrs, proxy)
+            cfg["min-p"], cfg["top-p"], cfg["top-k"], cfg["repeat-penalty"], effort, hdrs, proxy, client_len)
         last = usage or last
         nid = f"m_{time.time_ns()}"
         asst = {"id": nid, "parent": prev_id, "role": "assistant"}
