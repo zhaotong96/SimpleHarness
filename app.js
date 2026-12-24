@@ -42,6 +42,8 @@ const BRANCH_COLORS = rootStyle.getPropertyValue("--branch-colors").trim().split
 const ROW_H = parseFloat(rootStyle.getPropertyValue("--row-h"));
 const LANE_W = parseFloat(rootStyle.getPropertyValue("--lane-w"));
 const PAD_L = parseFloat(rootStyle.getPropertyValue("--pad-l"));
+const CURVE_A = parseFloat(rootStyle.getPropertyValue("--curve-a"));
+const CURVE_B = parseFloat(rootStyle.getPropertyValue("--curve-b"));
 let currentId = null;
 let sessionRecords = [];
 let stagedImages = [];
@@ -73,13 +75,6 @@ function fmtSize(bytes) {
   if (bytes < 1024) return bytes + "B";
   if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + "KB";
   return (bytes / (1024 * 1024)).toFixed(1) + "MB";
-}
-
-// 时间戳对话名, 字典序即时间序
-function newName() {
-  const d = new Date();
-  const p = (n, w) => String(n).padStart(w || 2, "0");
-  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}-${p(d.getMilliseconds(), 3)}`;
 }
 
 // 渲染内容: 字符串或 text/image_url parts
@@ -128,7 +123,6 @@ function renderPreview() {
     item.className = "preview-file";
     const icon = document.createElement("span");
     icon.className = "preview-file-icon";
-    icon.textContent = "📄";
     const info = document.createElement("span");
     info.className = "preview-file-name";
     info.title = `${f.name} (${fmtSize(f.size)})`;
@@ -360,10 +354,10 @@ function renderGraph() {
       path.setAttribute("d", `M ${px} ${py} L ${cx} ${cy}`);
     } else {
       if (i === pIdx + 1) {
-        path.setAttribute("d", `M ${px} ${py} C ${px} ${py + 13}, ${cx} ${cy - 13}, ${cx} ${cy}`);
+        path.setAttribute("d", `M ${px} ${py} C ${px} ${py + CURVE_A}, ${cx} ${cy - CURVE_A}, ${cx} ${cy}`);
       } else {
         const yCurveEnd = py + ROW_H;
-        path.setAttribute("d", `M ${px} ${py} C ${px} ${py + 13}, ${cx} ${yCurveEnd - 10}, ${cx} ${yCurveEnd} L ${cx} ${cy}`);
+        path.setAttribute("d", `M ${px} ${py} C ${px} ${py + CURVE_A}, ${cx} ${yCurveEnd - CURVE_B}, ${cx} ${yCurveEnd} L ${cx} ${cy}`);
       }
     }
     path.setAttribute("class", "graph-edge" + (isActiveEdge ? " active" : ""));
@@ -381,18 +375,17 @@ function renderGraph() {
     const bId = branchOfNode.get(m.id);
     const lane = laneOfBranch.get(bId) || 0;
     const color = BRANCH_COLORS[bId % BRANCH_COLORS.length];
-    const dotX = PAD_L + lane * LANE_W;
 
     const row = document.createElement("div");
     row.className = "graph-node" + (isCurrent ? " checked-out" : inPath ? " in-path" : "");
     row.style.setProperty("--branch-color", color);
+    row.style.setProperty("--lane", lane);
 
     const spacer = document.createElement("div");
     spacer.className = "graph-spacer";
 
     const dot = document.createElement("span");
     dot.className = "graph-dot";
-    dot.style.left = `${dotX}px`;
     spacer.appendChild(dot);
 
     const roleTag = document.createElement("span");
@@ -974,11 +967,11 @@ function bindEditable(el, msg, field = "content") {
     bar.className = "edit-bar";
 
     const okBtn = document.createElement("button");
-    okBtn.textContent = "✓";
+    okBtn.className = "edit-ok";
     okBtn.title = "保存并落盘 (Ctrl+Enter)";
 
     const cancelBtn = document.createElement("button");
-    cancelBtn.textContent = "✕";
+    cancelBtn.className = "edit-cancel";
     cancelBtn.title = "取消 (Esc)";
 
     const restoreView = () => {
@@ -1046,7 +1039,6 @@ const watchHint = document.getElementById("watch-hint");
 // 后台同步提示条
 function setWatchHint(text) {
   watchHint.textContent = text || "";
-  watchHint.classList.toggle("hidden", !text);
 }
 
 // 探测后台生成: 锁定并轮询快照, 结束回填用量
@@ -1106,7 +1098,8 @@ async function restore() {
     add("err", "history list failed " + e);
     return;
   }
-  convo = names.length ? names[names.length - 1] : newName();
+  convo = names.length ? names[names.length - 1] : "";
+  if (!convo) return;
   try {
     const resp = await fetch("/conversation/" + convo);
     const data = await resp.json();
@@ -1169,9 +1162,14 @@ async function saveChoice(server, model, effort) {
 
 let modelMeta = new Map();
 
+// 从 /models 元数据解析上下文窗口: llama meta.n_ctx 或 OpenRouter context_length
+function modelNctx(m) {
+  return Number(m?.meta?.n_ctx || m?.context_length || m?.top_provider?.context_length) || 0;
+}
+
 // 当前模型的上下文窗口
 function currentNctx() {
-  return Number(modelMeta.get(modelEl.value)?.n_ctx) || 0;
+  return modelNctx(modelMeta.get(modelEl.value));
 }
 
 // 思考档位映射
@@ -1337,7 +1335,7 @@ input.ondragover = document.body.ondragover = (e) => e.preventDefault();
 input.ondrop = document.body.ondrop = dropFiles;
 
 newBranchBtn.onclick = () => {
-  convo = newName();
+  convo = "";
   messages = [];
   currentId = null;
   sessionRecords = [];
@@ -1358,7 +1356,7 @@ divider.onpointerdown = (e) => {
   divider.setPointerCapture(e.pointerId);
   divider.classList.add("dragging");
   document.body.classList.add("dragging");
-  const move = (ev) => layout.style.setProperty("--sidebar-w", `${Math.min(window.innerWidth * 0.6, Math.max(160, ev.clientX))}px`);
+  const move = (ev) => layout.style.setProperty("--sidebar-drag", `${ev.clientX}px`);
   const stop = () => {
     divider.classList.remove("dragging");
     document.body.classList.remove("dragging");

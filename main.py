@@ -64,11 +64,6 @@ def fetch_models(s, timeout, proxy=None):
         return json.loads(r.read().decode())["data"]
 
 
-# 模型上下文窗口: llama meta.n_ctx 或 OpenRouter context_length
-def model_n_ctx(m):
-    return (m.get("meta") or {}).get("n_ctx") or m.get("context_length") or (m.get("top_provider") or {}).get("context_length")
-
-
 # 选上游节点与模型, 未指定则用配置或探测; n_ctx 可由前端传入
 def upstream(cfg, server_id=None, model_id=None, n_ctx=None):
     sid = server_id or cfg["current-llm"]
@@ -78,9 +73,7 @@ def upstream(cfg, server_id=None, model_id=None, n_ctx=None):
     if model_id or s.get("model"):
         model = model_id or s["model"]
     else:
-        m = fetch_models(s, cfg["models-timeout"], proxy)[0]
-        model = m["id"]
-        n_ctx = n_ctx or model_n_ctx(m)
+        model = fetch_models(s, cfg["models-timeout"], proxy)[0]["id"]
     n_ctx = n_ctx or s.get("n-ctx") or cfg.get("default-n-ctx")
     return base, model, n_ctx, auth(s), proxy
 
@@ -279,7 +272,7 @@ def convo_path(name):
     return store_file("conversation-dir", name, "json")
 
 
-# 服务端生成时间戳会话名 (与前端 newName 同构), 占用或已存在则顺延毫秒
+# 服务端生成时间戳会话名, 占用或已存在则顺延毫秒
 def new_convo_name():
     t = time.time()
     while True:
@@ -478,8 +471,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(404, {"error": "no server"})
             try:
                 proxy = s.get("proxy") if "proxy" in s else cfg.get("proxy")
-                return self.send_json(200, [{"id": m["id"], "reasoning": m.get("reasoning"), "n_ctx": model_n_ctx(m)}
-                                            for m in fetch_models(s, cfg["models-timeout"], proxy)])
+                return self.send_json(200, [{
+                    "id": m["id"],
+                    "reasoning": m.get("reasoning"),
+                    "meta": m.get("meta"),
+                    "context_length": m.get("context_length"),
+                    "top_provider": m.get("top_provider"),
+                } for m in fetch_models(s, cfg["models-timeout"], proxy)])
             except Exception as e:
                 return self.send_json(500, {"error": str(e)[:120]})
         if self.path == "/skills":

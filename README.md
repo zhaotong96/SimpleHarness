@@ -46,7 +46,7 @@ shell 技能真实执行、不做沙箱隔离 (预期设计, 单机单用户, �
 
 ## 上下文
 侧栏显示用量; 每次发送前按 `compact-ratio` (默认 0.8) 判定: 先折叠最老工具结果 (只改工作态, 账本不动), 仍超则保留最近 3 轮, 更早历史压成 system 交接单 (压缩告知 + 首轮指令 + 交接摘要 + 近三轮指令), 写进工作态并作为 `append` 事件入账本, 供分支检出重放。
-上下文窗口取当前模型 `/models` 返回的 `n_ctx` (OpenRouter `context_length`, 本地 llama `meta.n_ctx`), 缺省回退服务器配置; 服务端支持前端透传 `n_ctx` 钉在 `_usage` 上。
+上下文窗口由前端从 `/models` 返回的模型元数据解析 `n_ctx` (OpenRouter `context_length`, 本地 llama `meta.n_ctx`), 缺省回退服务器配置; `/chat` 透传 `n_ctx` 钉在 `_usage` 上。
 用量只两个来源: 上游真实 `usage` 钉在该轮 assistant 节点的 `_usage` 上, 随工作态与账本落盘, restore/checkout 直接读回; 全无 `_usage` 时才退回 `estimateTokens` (与发送载荷同构, 不计 `reasoning_content`, 图片每张 2600 字符, 2.5 字符/token)。显示以真实消耗为分子、当前模型窗口为分母, 节点原窗口留在 `title`; 估算值带 `~` 前缀。
 思考内容: 快照与账本原样保存; 同一轮工具续问随 `messages` 发回上游, 跨用户轮由服务端上游载荷剥离; 压缩交接摘要不含思考内容。
 
@@ -60,6 +60,7 @@ shell 技能真实执行、不做沙箱隔离 (预期设计, 单机单用户, �
 
 ## 上游
 `config.json` 声明节点 (host、api-key、current-llm); 模型名优先取 server.model, 否则问 `/models`。
+`/models` 只裁剪透传模型元数据 (id/reasoning/meta/context_length/top_provider), 窗口解析在前端。
 模型列表按发起请求的 `serverId` 校验当前选择: 服务器已切走时丢弃过期响应与过期失败, 不覆盖列表/元数据/选择, 过期 `onchange` 也不回写配置。
 启动时优先恢复 `current-llm` (不可用才回退环境变量服务器或首项); 显式切换服务器即持久化 `current-llm`, 环境变量服务器的模型仍不落盘, 刷新保持所选服务器。
 思考强度用顶层 `reasoning_effort`: `none`/`low`/`high`/`xhigh`, 关闭用 `none`。
@@ -81,8 +82,6 @@ shell 技能真实执行、不做沙箱隔离 (预期设计, 单机单用户, �
 - [ ] Markdown 补齐链接、表格、嵌套列表、分隔线
 - [ ] 代码块复制按钮与语法高亮
 - [ ] 视频输入的前端入口 (上游已声明 video, 前端只编码图片)
-- [ ] 统一 `.hidden` 规则, 去掉 `#watch-hint`/`#lightbox` 重复定义
-- [ ] 图谱曲线常量 (13/-10) 与 `--row-h` 解耦
 - [ ] 图谱节点键盘可达、分界线键盘调整宽度与焦点管理
 - [ ] 侧栏宽度/收起状态持久化 (`localStorage`)
 
