@@ -1154,16 +1154,15 @@ function serverById(id) {
   return (cfgCache?.["llm-servers"] || []).find((x) => x.id === id);
 }
 
-// 持久化选择; 环境变量服务器不落盘
+// 持久化当前服务器/模型/思考强度; 环境变量服务器的模型由接口自动识别, 不落盘
 async function saveChoice(server, model, effort) {
   if (!server) return;
   const s = serverById(server);
-  if (envKeyName(s)) return;
   try {
     await fetch("/config", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({server, model: model || "", effort: effort || ""})
+      body: JSON.stringify({server, model: envKeyName(s) ? "" : (model || ""), effort: effort || ""})
     });
   } catch (e) {}
 }
@@ -1192,12 +1191,13 @@ function applyEffort() {
   }
 }
 
-// 拉取模型列表并恢复选择
+// 拉取模型列表并恢复选择; 服务器已切走时丢弃过期响应
 async function loadModels(serverId) {
   if (!serverId) return;
   modelEl.innerHTML = "<option>loading...</option>";
   try {
     const list = await (await fetch("/models?server=" + encodeURIComponent(serverId))).json();
+    if (serverId !== serverEl.value) return;
     const ids = list.map((m) => m.id).sort((a, b) => a.localeCompare(b));
     modelMeta = new Map(list.map((m) => [m.id, m]));
     modelEl.innerHTML = "";
@@ -1216,6 +1216,7 @@ async function loadModels(serverId) {
       saveChoice(serverId, ids[0]);
     }
   } catch (e) {
+    if (serverId !== serverEl.value) return;
     modelEl.innerHTML = "<option value=''>load error</option>";
   }
   applyEffort();
@@ -1258,11 +1259,14 @@ async function initServers() {
       opt.textContent = s.id;
       serverEl.appendChild(opt);
     }
-    // 环境变量服务器自动选中, 不落盘
+    // 优先恢复已保存的 current-llm; 其不可用时才自动选环境变量服务器或首项
     let want = servers[0]?.id;
-    if (servers.some((s) => s.id === cfgCache["current-llm"])) want = cfgCache["current-llm"];
-    const auto = servers.find((s) => envKeyName(s));
-    if (auto) want = auto.id;
+    if (servers.some((s) => s.id === cfgCache["current-llm"])) {
+      want = cfgCache["current-llm"];
+    } else {
+      const auto = servers.find((s) => envKeyName(s));
+      if (auto) want = auto.id;
+    }
     if (want) serverEl.value = want;
     showUsage();
     await loadModels(serverEl.value);
@@ -1273,10 +1277,12 @@ async function initServers() {
 }
 
 serverEl.onchange = async () => {
-  await loadModels(serverEl.value);
-  const s = serverById(serverEl.value);
+  const serverId = serverEl.value;
+  await loadModels(serverId);
+  if (serverId !== serverEl.value) return;
+  const s = serverById(serverId);
   if (s) s.model = modelEl.value;
-  saveChoice(serverEl.value, modelEl.value);
+  saveChoice(serverId, modelEl.value);
 };
 
 modelEl.onchange = () => {

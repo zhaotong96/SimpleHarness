@@ -60,6 +60,8 @@ shell 技能真实执行、不做沙箱隔离 (预期设计, 单机单用户, �
 
 ## 上游
 `config.json` 声明节点 (host、api-key、current-llm); 模型名优先取 server.model, 否则问 `/models`。
+模型列表按发起请求的 `serverId` 校验当前选择: 服务器已切走时丢弃过期响应与过期失败, 不覆盖列表/元数据/选择, 过期 `onchange` 也不回写配置。
+启动时优先恢复 `current-llm` (不可用才回退环境变量服务器或首项); 显式切换服务器即持久化 `current-llm`, 环境变量服务器的模型仍不落盘, 刷新保持所选服务器。
 思考强度用顶层 `reasoning_effort`: `none`/`low`/`high`/`xhigh`, 关闭用 `none`。
 思考开启首字约 5s; 关闭时不吐 reasoning 增量, 工具轮次期间可静默约 2min。
 
